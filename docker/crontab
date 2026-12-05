@@ -24,10 +24,10 @@ PYTHONPATH=/app
 0 8 * * 1-5 cd /app && flock -n /app/data/storage/.cron_tw.lock bash -c "python scripts/sync_twse_market.py && python scripts/sync_global_universe.py && python main.py --market tw" >> /app/logs/cron_tw.log 2>&1
 
 # 6. 台股盤後結算與開獎驗證管線 (週一至週五 下午 16:00 - 結算收盤日 K、三大法人、券商主力、法說會、MOPS 與開獎驗證)
-0 16 * * 1-5 cd /app && flock -n /app/data/storage/.cron_tw_close.lock bash -c "python scripts/sync_twse_market.py && python scripts/sync_global_universe.py && python scripts/verify_forecasts.py --all-due" >> /app/logs/cron_tw_close.log 2>&1
+0 16 * * 1-5 cd /app && flock -n /app/data/storage/.cron_tw_close.lock bash -c "python scripts/sync_twse_market.py && python scripts/sync_global_universe.py && python scripts/verify_forecasts.py --db /app/data/storage/stock_quant.duckdb --all-due" >> /app/logs/cron_tw_close.log 2>&1
 
 # 7. 美股開盤前買進決策 (週一至週五 晚上 20:30)
-30 20 * * 1-5 cd /app && flock -n /app/data/storage/.cron_us.lock bash -c "python scripts/sync_global_universe.py && python main.py --market us && python scripts/verify_forecasts.py --all-due" >> /app/logs/cron_us.log 2>&1
+30 20 * * 1-5 cd /app && flock -n /app/data/storage/.cron_us.lock bash -c "python scripts/sync_global_universe.py && python main.py --market us && python scripts/verify_forecasts.py --db /app/data/storage/stock_quant.duckdb --all-due" >> /app/logs/cron_us.log 2>&1
 
 # 8. Podcast 財經雷達定時巡檢 (每 3 小時自動同步最新 BigGo 音訊情報)
 0 */3 * * * cd /app && flock -n /app/data/storage/.cron_podcast.lock python -m data.podcast_service --sync --pages=3 >> /app/logs/podcast_cron.log 2>&1

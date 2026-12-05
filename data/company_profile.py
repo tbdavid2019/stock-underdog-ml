@@ -1,7 +1,7 @@
 """
 data/company_profile.py - 公司簡介與即時新聞提取服務 (支援 2md 原生批次、多級 Fallback 與並發節流)
 
-整合 2md URL to Markdown API (https://2md.aiurl.tw / https://2md.glsoft.ai / https://create360.ai)
+整合 2md URL to Markdown API (https://2md.david888.com / https://2md.glsoft.ai / https://create360.ai)
 提供股票代碼 (如 9945.TW, 2330.TW, AAPL) 之繁體中文公司簡介、核心營運業務、董事長/股本與最新新聞摘要。
 支援 2md 原生批次 (POST /v1/batch)、全域信號量節流、超時延長與 DuckDB 股票名稱解析。
 """
@@ -30,7 +30,7 @@ class CompanyProfileService:
     """公司簡介與即時新聞服務 (支援 2md 原生批次、多級 Fallback、20天磁碟持久化快取與並發節流)"""
 
     FALLBACK_2MD_HOSTS = [
-        "https://2md.aiurl.tw",
+        "https://2md.david888.com",
         "https://2md.glsoft.ai",
         "https://create360.ai"
     ]

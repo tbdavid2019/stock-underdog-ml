@@ -139,7 +139,7 @@ def _probe_answerbook(timeout: float = DEFAULT_PROBE_TIMEOUT) -> Tuple[int, List
 def _probe_investing(timeout: float = DEFAULT_PROBE_TIMEOUT) -> Tuple[int, List[str], Optional[str]]:
     """Investing.com 總經與財經日曆 (2MD Proxy 通道) 金絲雀探針"""
     target = "https://www.investing.com/central-banks/fed-rate-monitor"
-    hosts = ["https://2md.aiurl.tw", "https://create360.ai"]
+    hosts = ["https://2md.david888.com", "https://2md.glsoft.ai", "https://create360.ai"]
     key_raw = os.getenv("INVESTING_2MD_KEYS") or os.getenv("CREATE360_API_KEY") or ""
     first_key = [k.strip() for k in key_raw.split(",") if k.strip()]
     headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}

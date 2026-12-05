@@ -1,7 +1,7 @@
 """
 data/polymarket_service.py - Polymarket Prediction Market Real-Money Macro Sentiment Service
 
-透過 2MD API (https://2md.aiurl.tw / https://2md.glsoft.ai / https://create360.ai)
+透過 2MD API (https://2md.david888.com / https://2md.glsoft.ai / https://create360.ai)
 以及 DoH (Google 8.8.8.8 / Cloudflare 1.1.1.1) 備援線路獲取 Polymarket 預測市場數據：
 1. 聯準會利率決策 (FOMC Rate Cut / Hike / Pause Real-Money Probabilities)
 2. 地緣政治與關稅風險 (Geopolitical Ceasefires, Tariffs, Sanctions)
@@ -32,7 +32,7 @@ class PolymarketService:
 
     # 1. 2MD 代理節點輪詢清單
     FALLBACK_2MD_HOSTS = [
-        "https://2md.aiurl.tw",
+        "https://2md.david888.com",
         "https://2md.glsoft.ai",
         "https://create360.ai",
     ]

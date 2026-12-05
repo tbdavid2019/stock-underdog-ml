@@ -24,30 +24,136 @@ def fetch_confirmed_bars(ticker, target_date):
             for idx, row in frame.iterrows()]
 
 
+def _batch_fetch_missing_bars(missing_pairs):
+    """Fetch missing daily bars in batched ticker-window requests via yfinance."""
+    import yfinance as yf
+    bars_map = {}
+    if not missing_pairs:
+        return bars_map
+    tickers = sorted({t for t, _ in missing_pairs})
+    dates = sorted({d for _, d in missing_pairs})
+    start_d = date.fromisoformat(dates[0])
+    end_d = date.fromisoformat(dates[-1]) + timedelta(days=1)
+    needed_by_ticker = {}
+    for t, d in missing_pairs:
+        needed_by_ticker.setdefault(t, set()).add(d)
+
+    chunk_size = 50
+    for i in range(0, len(tickers), chunk_size):
+        chunk = tickers[i : i + chunk_size]
+        try:
+            df = yf.download(
+                chunk,
+                start=start_d.isoformat(),
+                end=end_d.isoformat(),
+                auto_adjust=True,
+                group_by="ticker",
+                progress=False,
+                threads=False,
+            )
+            if df is None or df.empty:
+                continue
+            for t in chunk:
+                try:
+                    sub = df if len(chunk) == 1 else df[t]
+                except Exception:
+                    continue
+                if sub is None or sub.empty or "Close" not in sub:
+                    continue
+                close_series = sub["Close"].dropna()
+                t_bars = {}
+                for idx, val in close_series.items():
+                    d_str = idx.strftime("%Y-%m-%d")
+                    if d_str in needed_by_ticker.get(t, ()):
+                        t_bars[d_str] = [{"date": d_str, "close": float(val), "complete": True, "source": "yfinance_adjusted_close"}]
+                for d_str in needed_by_ticker.get(t, ()):
+                    if d_str in t_bars:
+                        bars_map[(t, d_str)] = t_bars[d_str]
+        except Exception:
+            continue
+    return bars_map
+
+
 def verify_due_forecasts(store, provider=fetch_confirmed_bars, *, now=None, dry_run=False):
     """Verify each due forecast once; missing target data remains pending."""
     now = now or datetime.now(timezone.utc)
     results = []
     bars_cache = {}
-    for forecast in store.list_forecasts():
-        forecast_id = forecast["forecast_id"]
-        if any(a.get("status") == "settled" for a in store.list_actuals(forecast_id, include_invalidated=False)):
-            continue
+
+    if not isinstance(store, ForecastStore):
+        for forecast in store.list_forecasts():
+            forecast_id = forecast["forecast_id"]
+            if any(a.get("status") == "settled" for a in store.list_actuals(forecast_id, include_invalidated=False)):
+                continue
+            target = date.fromisoformat(str(forecast["target_date"])[:10])
+            if now < session_close(target, forecast["market"]).astimezone(timezone.utc):
+                continue
+            key = (forecast["ticker"], target.isoformat())
+            try:
+                if key not in bars_cache:
+                    bars_cache[key] = provider(*key)
+            except Exception:
+                if not dry_run:
+                    store.mark_pending(forecast_id, "provider_unavailable")
+                result = {"status": "pending", "reason": "provider_unavailable"}
+            else:
+                result = verify_forecast(store, forecast_id, bars_cache[key], now=now,
+                    source="yfinance_adjusted_close", price_basis="adjusted_close", dry_run=dry_run)
+            results.append({"forecast_id": forecast_id, **result})
+        return results
+
+    due_forecasts = []
+    due_pairs = set()
+    for forecast in store.list_unsettled_forecasts():
         target = date.fromisoformat(str(forecast["target_date"])[:10])
         if now < session_close(target, forecast["market"]).astimezone(timezone.utc):
             continue
-        key = (forecast["ticker"], target.isoformat())
-        try:
-            if key not in bars_cache:
+        due_forecasts.append(forecast)
+        due_pairs.add((forecast["ticker"], target.isoformat()))
+
+    if not due_forecasts:
+        return results
+
+    if provider is fetch_confirmed_bars:
+        bars_cache.update(store.load_local_bars(sorted(due_pairs)))
+        missing_pairs = sorted(due_pairs - set(bars_cache.keys()))
+        if missing_pairs:
+            bars_cache.update(_batch_fetch_missing_bars(missing_pairs))
+    else:
+        for key in sorted(due_pairs):
+            try:
                 bars_cache[key] = provider(*key)
-        except Exception:
-            if not dry_run:
-                store.mark_pending(forecast_id, "provider_unavailable")
+            except Exception as exc:
+                bars_cache[key] = exc
+
+    pending_writes = []
+    for forecast in due_forecasts:
+        forecast_id = forecast["forecast_id"]
+        target = date.fromisoformat(str(forecast["target_date"])[:10])
+        key = (forecast["ticker"], target.isoformat())
+        bar_entry = bars_cache.get(key, [])
+        if isinstance(bar_entry, Exception):
             result = {"status": "pending", "reason": "provider_unavailable"}
+            if not dry_run:
+                pending_writes.append((forecast_id, "pending", {"reason": "provider_unavailable"}))
         else:
-            result = verify_forecast(store, forecast_id, bars_cache[key], now=now,
-                source="yfinance_adjusted_close", price_basis="adjusted_close", dry_run=dry_run)
+            src = bar_entry[0].get("source", "yfinance_adjusted_close") if bar_entry else "yfinance_adjusted_close"
+            result = verify_forecast(
+                store, forecast_id, bar_entry, now=now,
+                source=src, price_basis="adjusted_close",
+                dry_run=dry_run, forecast_record=forecast, defer_write=True,
+            )
+            if not dry_run:
+                st = result["status"]
+                if st == "settled":
+                    actual_payload = {k: v for k, v in result.items() if k != "status"}
+                    pending_writes.append((forecast_id, "settled", actual_payload))
+                else:
+                    pending_writes.append((forecast_id, st, {"reason": result["reason"], "target_date": result["target_date"]}))
         results.append({"forecast_id": forecast_id, **result})
+
+    if not dry_run and pending_writes:
+        store.write_actuals_batch(pending_writes)
     return results
 
 

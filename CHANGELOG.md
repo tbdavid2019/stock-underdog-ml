@@ -6,6 +6,19 @@
 
 ---
 
+## 2026-12-05 (v2.6.1)
+
+### Fixed (Cron Forecast Verification)
+- **⚡ 修復開獎驗證 N+1 效能瓶頸 (`data/forecast_store.py`, `backtest/verification.py`, `scripts/verify_forecasts.py`)**：
+  - 消除 `verify_due_forecasts()` 逐筆開啟 DuckDB 的 O(N²) N+1 查詢與寫入問題，改用單次 SQL `list_unsettled_forecasts()` 撈取未結算預測並以 `write_actuals_batch()` 單一交易批次寫入。
+  - 優先讀取本地 `tw_daily_bars` 與 `global_daily_bars`，僅對本地缺少之日期以每批 50 檔 `yf.download` 批次補抓收盤價，將 15 萬筆累積預測之開獎時間由數小時縮短至秒～分鐘級。
+- **⏰ 補齊排程開獎驗證 `--db` 參數 (`docker/crontab`)**：
+  - 修正週一至週五 `16:00`（台股盤後結算）與 `20:30`（美股開盤前）呼叫 `scripts/verify_forecasts.py --all-due` 時漏傳 `--db /app/data/storage/stock_quant.duckdb` 導致報錯跳過的問題，並已重載 `stock-underdog-ml-cron` 容器內排程。
+
+### Changed (2MD Endpoint Migration)
+- **🌐 更新 2MD 主節點與容災順序 (`data/company_profile.py`, `data/investing_service.py`, `data/polymarket_service.py`, `data/loader_canary.py`)**：
+  - 將停用的 `https://2md.aiurl.tw` 替換為自建新節點 `https://2md.david888.com` 作為 Primary，並將 `https://2md.glsoft.ai` 設為第二順位的 Fallback（`https://create360.ai` 為第三順位）。
+
 ## 2026-11-06 (v2.6.0)
 
 ### Part A: 主表欄位動態排序直覺切換與快取防呆

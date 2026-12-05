@@ -53,9 +53,10 @@ def resolve_target_session(last_complete_bar: str | dt.date, market: str, horizo
 def verify_forecast(store: Any, forecast_id: str, bars: Iterable[Mapping[str, Any]], *,
                     now: dt.datetime | None = None, source: str = "market_data",
                     source_revision: str = "unknown", price_basis: str = "adjusted_close",
-                    dry_run: bool = False) -> dict[str, Any]:
+                    dry_run: bool = False, forecast_record: Mapping[str, Any] | None = None,
+                    defer_write: bool = False) -> dict[str, Any]:
     """Settle only the forecast's target session; absence never rolls forward."""
-    forecast = store.get_forecast(forecast_id)
+    forecast = forecast_record if forecast_record is not None else store.get_forecast(forecast_id)
     if not forecast:
         raise KeyError(f"unknown forecast_id: {forecast_id}")
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -63,7 +64,7 @@ def verify_forecast(store: Any, forecast_id: str, bars: Iterable[Mapping[str, An
     target = dt.date.fromisoformat(str(forecast["target_date"])[:10])
     target_close = session_close(target, market)
     def pending(reason: str, status: str = "pending"):
-        if not dry_run:
+        if not dry_run and not defer_write:
             if status == "invalid":
                 store.mark_invalid(forecast_id, reason, target_date=target.isoformat())
             else:
@@ -103,6 +104,6 @@ def verify_forecast(store: Any, forecast_id: str, bars: Iterable[Mapping[str, An
     details = {"actual": price, "actual_price": price,
                "target_date": target.isoformat(), "source": source, "source_revision": source_revision,
                "price_basis": price_basis, "actual_available_at": available, "verified_at": now.isoformat()}
-    if not dry_run:
+    if not dry_run and not defer_write:
         store.settle_forecast(forecast_id, details)
     return {"status": "settled", **details}

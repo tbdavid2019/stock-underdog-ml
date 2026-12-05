@@ -210,13 +210,24 @@ class ForecastStore:
         rows = self.list_forecasts({"forecast_id": forecast_id})
         return rows[0] if rows else None
 
-    def _write_actual(self, forecast_id: str, status: str, actual: Mapping[str, Any]) -> str:
+    _ACTUAL_STABLE_KEYS = ("actual", "actual_price", "target_date", "source", "source_revision", "price_basis", "reason")
+
+    def _prepare_actual(self, forecast_id: str, status: str, actual: Mapping[str, Any]):
         p = dict(actual)
+        if status == "settled":
+            if "actual" not in p and "actual_price" in p:
+                p["actual"] = p["actual_price"]
+            if "actual" not in p or "source" not in p or "price_basis" not in p:
+                raise ValueError("settlement requires actual, source, and price_basis")
         encoded = _json(p)
-        stable_keys = ("actual", "actual_price", "target_date", "source", "source_revision", "price_basis", "reason")
-        stable = {key: p[key] for key in stable_keys if key in p}
+        stable = {key: p[key] for key in self._ACTUAL_STABLE_KEYS if key in p}
         version = str(p.get("actual_version_id") or self._identity("act", {"forecast_id": forecast_id, "status": status, "data": stable}))
         verified_at = str(p.get("verified_at") or dt.datetime.now(dt.timezone.utc).isoformat())
+        params = [version, forecast_id, status, p.get("reason"), p.get("actual"), p.get("target_date"), p.get("source"), p.get("source_revision"), p.get("price_basis"), encoded, verified_at]
+        return version, status, stable, verified_at, params
+
+    def _write_actual(self, forecast_id: str, status: str, actual: Mapping[str, Any]) -> str:
+        version, status, stable, verified_at, params = self._prepare_actual(forecast_id, status, actual)
         with self._lock(), self._connect() as con:
             con.execute("BEGIN TRANSACTION")
             try:
@@ -225,7 +236,7 @@ class ForecastStore:
                 existing = con.execute("SELECT payload_json,status FROM forecast_actuals WHERE actual_version_id=?", [version]).fetchone()
                 if existing:
                     old = json.loads(existing[0])
-                    old_stable = {key: old[key] for key in stable_keys if key in old}
+                    old_stable = {key: old[key] for key in self._ACTUAL_STABLE_KEYS if key in old}
                     if existing[1] != status or old_stable != stable:
                         raise ValueError("actual version identity already has different content")
                     con.execute("COMMIT")
@@ -235,12 +246,111 @@ class ForecastStore:
                     con.execute("UPDATE performance_snapshots SET invalidated_at=? WHERE invalidated_at IS NULL", [verified_at])
                     con.execute("UPDATE health_snapshots SET invalidated_at=? WHERE invalidated_at IS NULL", [verified_at])
                 con.execute("""INSERT INTO forecast_actuals(actual_version_id,forecast_id,status,reason,actual,target_date,source,source_revision,price_basis,payload_json,verified_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", [version, forecast_id, status, p.get("reason"), p.get("actual"), p.get("target_date"), p.get("source"), p.get("source_revision"), p.get("price_basis"), encoded, verified_at])
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", params)
                 con.execute("COMMIT")
             except Exception:
                 con.execute("ROLLBACK")
                 raise
         return version
+
+    def list_unsettled_forecasts(self) -> list[dict[str, Any]]:
+        """Return all forecast records without an active settled actual in a single query."""
+        with self._lock(), self._connect() as con:
+            rows = con.execute("""SELECT f.payload_json FROM forecast_records f
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM forecast_actuals a
+                    WHERE a.forecast_id = f.forecast_id AND a.status = 'settled' AND a.invalidated_at IS NULL
+                )
+                ORDER BY f.created_at, f.forecast_id""").fetchall()
+            return [json.loads(r[0]) for r in rows]
+
+    def load_local_bars(self, pairs: Sequence[tuple[str, str]]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Look up locally stored daily closes in global_daily_bars and tw_daily_bars."""
+        if not pairs:
+            return {}
+        pair_set = {(str(t), str(d)[:10]) for t, d in pairs}
+        dates = sorted({d for _, d in pair_set})
+        out: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        with self._lock(), self._connect() as con:
+            tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+            placeholders = ",".join("?" for _ in dates)
+            if "tw_daily_bars" in tables:
+                for ticker, bar_date, close in con.execute(
+                    f"SELECT ticker, date, close FROM tw_daily_bars WHERE date IN ({placeholders}) AND close IS NOT NULL",
+                    dates,
+                ).fetchall():
+                    key = (str(ticker), str(bar_date)[:10])
+                    if key in pair_set:
+                        out[key] = [{"date": key[1], "close": float(close), "complete": True, "source": "tw_daily_bars"}]
+            if "global_daily_bars" in tables:
+                for ticker, bar_date, close in con.execute(
+                    f"SELECT ticker, date, close FROM global_daily_bars WHERE date IN ({placeholders}) AND close IS NOT NULL",
+                    dates,
+                ).fetchall():
+                    key = (str(ticker), str(bar_date)[:10])
+                    if key in pair_set:
+                        out[key] = [{"date": key[1], "close": float(close), "complete": True, "source": "global_daily_bars"}]
+        return out
+
+    def write_actuals_batch(self, entries: Sequence[tuple[str, str, Mapping[str, Any]]]) -> list[str]:
+        """Persist forecast verification outcomes in one transaction."""
+        if not entries:
+            return []
+        prepared = []
+        seen_versions: dict[str, tuple[str, dict[str, Any]]] = {}
+        for forecast_id, status, actual in entries:
+            version, st, stable, verified_at, params = self._prepare_actual(forecast_id, status, actual)
+            if version in seen_versions:
+                if seen_versions[version] != (st, stable):
+                    raise ValueError("actual version identity already has different content")
+                continue
+            seen_versions[version] = (st, stable)
+            prepared.append((forecast_id, version, st, stable, verified_at, params))
+
+        with self._lock(), self._connect() as con:
+            known_fids = {r[0] for r in con.execute("SELECT forecast_id FROM forecast_records").fetchall()}
+            for forecast_id, *_ in prepared:
+                if forecast_id not in known_fids:
+                    raise KeyError(f"unknown forecast_id: {forecast_id}")
+            existing_map = {
+                r[0]: (r[1], json.loads(r[2]))
+                for r in con.execute("SELECT actual_version_id, status, payload_json FROM forecast_actuals").fetchall()
+            }
+            to_insert = []
+            settled_invalidation = []
+            latest_settled_ts = None
+            for forecast_id, version, st, stable, verified_at, params in prepared:
+                if version in existing_map:
+                    ex_status, old = existing_map[version]
+                    old_stable = {key: old[key] for key in self._ACTUAL_STABLE_KEYS if key in old}
+                    if ex_status != st or old_stable != stable:
+                        raise ValueError("actual version identity already has different content")
+                    continue
+                to_insert.append(params)
+                if st == "settled":
+                    settled_invalidation.append((verified_at, forecast_id))
+                    latest_settled_ts = verified_at
+
+            if to_insert:
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    if settled_invalidation:
+                        con.executemany(
+                            "UPDATE forecast_actuals SET invalidated_at=? WHERE forecast_id=? AND status='settled' AND invalidated_at IS NULL",
+                            settled_invalidation,
+                        )
+                        con.execute("UPDATE performance_snapshots SET invalidated_at=? WHERE invalidated_at IS NULL", [latest_settled_ts])
+                        con.execute("UPDATE health_snapshots SET invalidated_at=? WHERE invalidated_at IS NULL", [latest_settled_ts])
+                    con.executemany(
+                        """INSERT INTO forecast_actuals(actual_version_id,forecast_id,status,reason,actual,target_date,source,source_revision,price_basis,payload_json,verified_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                        to_insert,
+                    )
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
+        return [item[1] for item in prepared]
 
     def settle_forecast(self, forecast_id: str, actual: Mapping[str, Any]) -> str:
         actual = dict(actual)

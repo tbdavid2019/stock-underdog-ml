@@ -1,7 +1,7 @@
 """
 data/investing_service.py - Investing.com 宏觀數據與美股行事曆整合服務
 
-透過 2MD API (https://2md.aiurl.tw / https://2md.glsoft.ai / https://create360.ai) 獲取 Investing.com 之：
+透過 2MD API (https://2md.david888.com / https://2md.glsoft.ai / https://create360.ai) 獲取 Investing.com 之：
 1. 聯準會利率決策監控 (Fed Rate Monitor Tool - CME FedWatch)
 2. 重磅總體經濟行事曆 (Economic Calendar - CPI, PCE, 非農, FOMC)
 3. 美股重量級財報行事曆 (US Earnings Calendar)
@@ -30,9 +30,9 @@ class InvestingService:
     """Investing.com 宏觀與行事曆資訊服務"""
 
     FALLBACK_2MD_HOSTS = [
-        "https://2md.aiurl.tw",
-        "https://create360.ai",
-        "https://2md.glsoft.ai"
+        "https://2md.david888.com",
+        "https://2md.glsoft.ai",
+        "https://create360.ai"
     ]
 
     BLOCKED_OR_ERROR_MARKERS = [
