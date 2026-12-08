@@ -25,8 +25,14 @@ def resolve_client_ip(request: Request) -> str:
     1. CF-Connecting-IP
     2. X-Real-IP
     3. client.host
-    If TRUSTED_PROXY_IPS env var is set (comma-separated), forwarding headers are
-    honored only when the direct socket peer is in TRUSTED_PROXY_IPS.
+
+    Proxy configuration (`TRUSTED_PROXY_IPS`):
+    - If `TRUSTED_PROXY_IPS` env var is set (comma-separated IPs), forwarding headers
+      (`CF-Connecting-IP`, `X-Real-IP`) are honored ONLY when `request.client.host`
+      matches an IP in `TRUSTED_PROXY_IPS`.
+    - If `TRUSTED_PROXY_IPS` is unset, `resolve_client_ip` preserves backward-compatible
+      header resolution; use `enforce_trusted_proxy_ip(request)` when strict
+      trusted-proxy-only header handling is desired.
     """
     trusted_env = os.getenv("TRUSTED_PROXY_IPS", "").strip()
     peer_ip = request.client.host if (request.client and request.client.host) else ""
@@ -46,13 +52,38 @@ def resolve_client_ip(request: Request) -> str:
     return "127.0.0.1"
 
 
+def enforce_trusted_proxy_ip(request: Request) -> str:
+    """
+    Strictly resolve client IP, honoring forwarding headers ONLY when
+    `TRUSTED_PROXY_IPS` is explicitly configured and the direct socket peer
+    (`request.client.host`) is in that trusted proxy set.
+    """
+    trusted_env = os.getenv("TRUSTED_PROXY_IPS", "").strip()
+    peer_ip = request.client.host if (request.client and request.client.host) else ""
+    if trusted_env and peer_ip:
+        trusted_set = {p.strip() for p in trusted_env.split(",") if p.strip()}
+        if peer_ip in trusted_set:
+            for header in ("CF-Connecting-IP", "X-Real-IP"):
+                val = request.headers.get(header)
+                if val and val.strip():
+                    return val.strip().split(",")[0].strip()
+    return peer_ip or "127.0.0.1"
+
+
 class SlidingWindowRateLimiter:
     """In-memory sliding window rate limiter per client IP with bounded memory."""
 
-    def __init__(self, default_limit: int = 60, window_seconds: int = 60, max_entries: int = 2000):
+    def __init__(
+        self,
+        default_limit: int = 60,
+        window_seconds: int = 60,
+        max_entries: int = 2000,
+        strict_proxy: bool = False,
+    ):
         self.default_limit = default_limit
         self.window_seconds = window_seconds
         self.max_entries = max_entries
+        self.strict_proxy = strict_proxy
         self._lock = threading.Lock()
         self._store: Dict[str, List[float]] = defaultdict(list)
 
@@ -68,7 +99,7 @@ class SlidingWindowRateLimiter:
                     self._store.pop(ip, None)
 
     def check(self, request: Request, limit: Optional[int] = None) -> None:
-        client_ip = resolve_client_ip(request)
+        client_ip = enforce_trusted_proxy_ip(request) if self.strict_proxy else resolve_client_ip(request)
         now = time.time()
         effective_limit = limit or self.default_limit
 
@@ -93,6 +124,12 @@ class SlidingWindowRateLimiter:
 
 # Global instance
 default_limiter = SlidingWindowRateLimiter()
+paper_limiter = SlidingWindowRateLimiter(
+    default_limit=60,
+    window_seconds=60,
+    max_entries=2000,
+    strict_proxy=True,
+)
 sync_limiter = SlidingWindowRateLimiter(default_limit=6, window_seconds=60, max_entries=2000)
 
 
@@ -169,6 +206,53 @@ def verify_watchlist_write_access(
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: Missing or invalid API key for write operation"
+        )
+
+    return True
+
+
+def _extract_api_token(
+    request: Optional[Request],
+    x_api_key: Optional[str] = None,
+    authorization: Optional[str] = None,
+) -> Optional[str]:
+    raw_key = x_api_key if isinstance(x_api_key, str) else None
+    raw_auth = authorization if isinstance(authorization, str) else None
+    if raw_key is None and request is not None:
+        raw_key = request.headers.get("X-API-Key")
+    if raw_auth is None and request is not None:
+        raw_auth = request.headers.get("Authorization")
+    if raw_key and raw_key.strip():
+        return raw_key.strip()
+    if raw_auth and raw_auth.startswith("Bearer "):
+        return raw_auth[7:].strip()
+    return None
+
+
+def verify_paper_read_access(
+    request: Request,
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    authorization: Optional[str] = Header(None),
+) -> bool:
+    """
+    Strictly fail-closed authentication for private paper accounts and backtest proof endpoints.
+    Always requires a valid WATCHLIST_API_KEY regardless of DEPLOYMENT_MODE or
+    ALLOW_ANONYMOUS_LOCAL_WRITES.
+    """
+    expected_key = os.getenv("WATCHLIST_API_KEY") or config.security.WATCHLIST_API_KEY
+    token = _extract_api_token(request, x_api_key=x_api_key, authorization=authorization)
+
+    if not expected_key or not expected_key.strip():
+        logger.warning("🚨 [Fail-Closed] 私有模擬盤/回測查詢遭拒絕：伺服器未設定 WATCHLIST_API_KEY")
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: WATCHLIST_API_KEY is required and not configured on server",
+        )
+
+    if not token or not secrets.compare_digest(token, expected_key.strip()):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: Missing or invalid API key for private paper/backtest access",
         )
 
     return True

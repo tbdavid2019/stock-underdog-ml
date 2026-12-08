@@ -22,8 +22,8 @@ class CovariateStore:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self):
-        return duckdb.connect(self.db_path)
+    def _connect(self, read_only: bool = False):
+        return duckdb.connect(self.db_path, read_only=read_only and (self.db_path != ":memory:"))
 
     @contextmanager
     def _write_lock(self):
@@ -72,6 +72,12 @@ class CovariateStore:
                 )
             """)
 
+    @staticmethod
+    def _require_aware_datetime(dt: datetime, name: str = "as_of") -> datetime:
+        if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
+            raise ValueError(f"{name} must be timezone-aware")
+        return dt
+
     def upsert_observations(self, observations: Iterable) -> int:
         rows = list(observations)
         if not rows:
@@ -82,6 +88,12 @@ class CovariateStore:
                 raise ValueError("covariate values must be finite")
             if getattr(o, 'raw_value', None) is not None and not math.isfinite(float(o.raw_value)):
                 raise ValueError("raw covariate values must be finite")
+            if getattr(o, 'published_at', None) is not None:
+                self._require_aware_datetime(o.published_at, "published_at")
+            if getattr(o, 'available_at', None) is not None:
+                self._require_aware_datetime(o.available_at, "available_at")
+            if getattr(o, 'ingested_at', None) is not None:
+                self._require_aware_datetime(o.ingested_at, "ingested_at")
             self._json(getattr(o, 'metadata', {}) or {})
         with self._write_lock():
             con = self._connect()
@@ -94,12 +106,13 @@ class CovariateStore:
                     [o.series_id, o.observation_date, o.source, o.revision]).fetchone()
                     if exists:
                         continue
+                    ingested_at = o.ingested_at if getattr(o, 'ingested_at', None) is not None else now
                     con.execute("""INSERT INTO covariate_observations
                     (series_id, observation_date, value, raw_value, unit, source,
                      published_at, available_at, ingested_at, revision, quality, metadata_json)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     [o.series_id, o.observation_date, o.value, getattr(o, 'raw_value', o.value),
-                     o.unit, o.source, o.published_at, o.available_at, now, o.revision,
+                     o.unit, o.source, o.published_at, o.available_at, ingested_at, o.revision,
                      getattr(o, 'quality', 'ok'), self._json(getattr(o, 'metadata', {}) or {})])
                     inserted += 1
                 con.execute("COMMIT")
@@ -110,18 +123,51 @@ class CovariateStore:
             finally:
                 con.close()
 
-    def get_observations(self, series_id: str, *, as_of: Optional[datetime] = None, include_revisions: bool = False):
+    def get_observations(
+        self,
+        series_id: str,
+        *,
+        as_of: Optional[datetime] = None,
+        include_revisions: bool = False,
+        mode: str = "replay",
+        strict_pit: bool = False,
+    ):
         from data.covariates import Observation
-        with self._write_lock(), self._connect() as con:
-            if as_of is None:
-                rows = con.execute("""SELECT series_id, observation_date, value, source, unit,
-                    published_at, available_at, revision, raw_value, quality, metadata_json, ingested_at
-                    FROM covariate_observations WHERE series_id=? ORDER BY observation_date, ingested_at""", [series_id]).fetchall()
-            else:
-                rows = con.execute("""SELECT series_id, observation_date, value, source, unit,
-                    published_at, available_at, revision, raw_value, quality, metadata_json, ingested_at
-                    FROM covariate_observations WHERE series_id=? AND available_at <= ?
-                    ORDER BY observation_date, available_at, ingested_at""", [series_id, as_of]).fetchall()
+
+        if mode not in ("replay", "live_pit"):
+            raise ValueError(f"invalid PIT mode: {mode!r}; expected 'replay' or 'live_pit'")
+        effective_mode = "live_pit" if strict_pit else mode
+        if as_of is not None:
+            self._require_aware_datetime(as_of, "as_of")
+        if effective_mode == "live_pit" and as_of is None:
+            raise ValueError("as_of is required when mode='live_pit' or strict_pit=True")
+
+        try:
+            with self._connect(read_only=True) as con:
+                if effective_mode == "live_pit":
+                    rows = con.execute("""SELECT series_id, observation_date, value, source, unit,
+                        published_at, available_at, revision, raw_value, quality, metadata_json, ingested_at
+                        FROM covariate_observations
+                        WHERE series_id=?
+                          AND (published_at IS NULL OR published_at <= ?)
+                          AND available_at IS NOT NULL AND available_at <= ?
+                          AND ingested_at IS NOT NULL AND ingested_at <= ?
+                        ORDER BY observation_date, available_at, ingested_at, source, revision""", [series_id, as_of, as_of, as_of]).fetchall()
+                elif as_of is None:
+                    rows = con.execute("""SELECT series_id, observation_date, value, source, unit,
+                        published_at, available_at, revision, raw_value, quality, metadata_json, ingested_at
+                        FROM covariate_observations WHERE series_id=?
+                        ORDER BY observation_date, available_at NULLS FIRST, ingested_at, source, revision""", [series_id]).fetchall()
+                else:
+                    rows = con.execute("""SELECT series_id, observation_date, value, source, unit,
+                        published_at, available_at, revision, raw_value, quality, metadata_json, ingested_at
+                        FROM covariate_observations
+                        WHERE series_id=?
+                          AND (published_at IS NULL OR published_at <= ?)
+                          AND available_at IS NOT NULL AND available_at <= ?
+                        ORDER BY observation_date, available_at, ingested_at, source, revision""", [series_id, as_of, as_of]).fetchall()
+        except duckdb.CatalogException:
+            return []
         latest = {}
         for row in rows:
             key = (row[0], row[1])
@@ -134,9 +180,12 @@ class CovariateStore:
                             quality=r[9], metadata=json.loads(r[10] or '{}'), ingested_at=r[11]) for r in latest.values()]
 
     def latest_observation_date(self, series_id: str):
-        with self._connect() as con:
-            row=con.execute("SELECT MAX(observation_date) FROM covariate_observations WHERE series_id=?",[series_id]).fetchone()
-        return row[0] if row else None
+        try:
+            with self._connect(read_only=True) as con:
+                row = con.execute("SELECT MAX(observation_date) FROM covariate_observations WHERE series_id=?", [series_id]).fetchone()
+            return row[0] if row else None
+        except duckdb.CatalogException:
+            return None
 
     def save_snapshot(self, snapshot_id, ticker, as_of, profile_id, payload):
         payload_json=self._json(payload)

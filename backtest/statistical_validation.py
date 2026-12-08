@@ -12,8 +12,31 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
+
+
+def _try_finite_float(value: Any) -> Optional[float]:
+    """嘗試將單一值轉為有限 float；非數值、bool、None 或 NaN/Inf 回傳 None"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _is_strict_finite_sequence(seq: Optional[Sequence[Any]]) -> bool:
+    """檢查序列是否完全由有限數值組成 (None 序列視為未使用)"""
+    if seq is None:
+        return True
+    if isinstance(seq, (str, bytes)):
+        return False
+    for x in seq:
+        if _try_finite_float(x) is None:
+            return False
+    return True
 
 
 def _clean_numeric_sequence(seq: Optional[Sequence[Any]]) -> np.ndarray:
@@ -22,15 +45,29 @@ def _clean_numeric_sequence(seq: Optional[Sequence[Any]]) -> np.ndarray:
         return np.array([], dtype=np.float64)
     cleaned = []
     for x in seq:
-        if x is None:
-            continue
-        try:
-            f = float(x)
-            if math.isfinite(f):
-                cleaned.append(f)
-        except (TypeError, ValueError):
-            continue
+        f = _try_finite_float(x)
+        if f is not None:
+            cleaned.append(f)
     return np.array(cleaned, dtype=np.float64)
+
+
+def _clean_aligned_pair_sequences(
+    primary: Sequence[Any],
+    secondary: Sequence[Any],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """對齊清理兩個等長序列，僅保留兩者皆為有限數值的交易日"""
+    cleaned_primary: List[float] = []
+    cleaned_secondary: List[float] = []
+    for p_val, s_val in zip(primary, secondary):
+        pf = _try_finite_float(p_val)
+        sf = _try_finite_float(s_val)
+        if pf is not None and sf is not None:
+            cleaned_primary.append(pf)
+            cleaned_secondary.append(sf)
+    return (
+        np.array(cleaned_primary, dtype=np.float64),
+        np.array(cleaned_secondary, dtype=np.float64),
+    )
 
 
 def _calc_max_drawdown(rets: np.ndarray) -> float:
@@ -51,10 +88,49 @@ def validate_returns_significance(
     trade_returns: Optional[Sequence[Any]] = None,
     random_seed: int = 42,
     b_bootstrap: int = 1000,
+    risk_free_returns: Optional[Sequence[Any]] = None,
+    block_length: Optional[int] = None,
+    strict_finite: bool = False,
 ) -> Dict[str, Any]:
     """執行完整統計顯著性檢定 (純函式，固定隨機種子可位元級重現)"""
 
-    d_rets = _clean_numeric_sequence(daily_returns)
+    rf_basis = "series" if risk_free_returns is not None else "zero"
+
+    if risk_free_returns is not None:
+        if daily_returns is None or len(daily_returns) != len(risk_free_returns):
+            raise ValueError("daily_returns and risk_free_returns must have the exact same length")
+
+    if strict_finite and (
+        not _is_strict_finite_sequence(daily_returns)
+        or not _is_strict_finite_sequence(risk_free_returns)
+        or not _is_strict_finite_sequence(trade_returns)
+    ):
+        res = {
+            "status": "invalid_non_finite_input",
+            "daily_sample_count": len(daily_returns) if daily_returns is not None else 0,
+            "trade_sample_count": len(trade_returns) if trade_returns is not None else 0,
+            "p_value_return": None,
+            "p_value_return_one_sided_rademacher": None,
+            "rademacher_tail": "one_sided_upper",
+            "p_value_max_drawdown": None,
+            "mc_95_worst_drawdown": None,
+            "sharpe_ci_low": None,
+            "sharpe_ci_high": None,
+            "observed_sharpe": None,
+            "observed_return_mean": None,
+            "observed_max_drawdown": None,
+            "risk_free_basis": rf_basis,
+            "is_statistically_significant": False,
+        }
+        json.dumps(res, allow_nan=False)
+        return res
+
+    if risk_free_returns is not None and daily_returns is not None:
+        d_rets, rf_rets = _clean_aligned_pair_sequences(daily_returns, risk_free_returns)
+        e_rets = d_rets - rf_rets
+    else:
+        d_rets = _clean_numeric_sequence(daily_returns)
+        e_rets = d_rets
     t_rets = _clean_numeric_sequence(trade_returns)
 
     t_count = len(d_rets)
@@ -69,6 +145,8 @@ def validate_returns_significance(
             "daily_sample_count": t_count,
             "trade_sample_count": m_count,
             "p_value_return": None,
+            "p_value_return_one_sided_rademacher": None,
+            "rademacher_tail": "one_sided_upper",
             "p_value_max_drawdown": None,
             "mc_95_worst_drawdown": None,
             "sharpe_ci_low": None,
@@ -76,21 +154,24 @@ def validate_returns_significance(
             "observed_sharpe": None,
             "observed_return_mean": None,
             "observed_max_drawdown": None,
+            "risk_free_basis": rf_basis,
             "is_statistically_significant": False,
         }
         json.dumps(res, allow_nan=False)
         return res
 
     # 2. 零變異與常數序列守衛
-    d_std = float(np.std(d_rets, ddof=1)) if t_count > 1 else 0.0
+    e_std = float(np.std(e_rets, ddof=1)) if t_count > 1 else 0.0
     t_std = float(np.std(t_rets, ddof=1)) if m_count > 1 else 0.0
 
-    if (t_count >= 30 and d_std <= 1e-12) or (t_count < 30 and m_count >= 10 and t_std <= 1e-12):
+    if (t_count >= 30 and e_std <= 1e-12) or (t_count < 30 and m_count >= 10 and t_std <= 1e-12):
         res = {
             "status": "degenerate_zero_variance",
             "daily_sample_count": t_count,
             "trade_sample_count": m_count,
             "p_value_return": 1.0,
+            "p_value_return_one_sided_rademacher": 1.0,
+            "rademacher_tail": "one_sided_upper",
             "p_value_max_drawdown": 1.0,
             "mc_95_worst_drawdown": 0.0,
             "sharpe_ci_low": 0.0,
@@ -98,6 +179,7 @@ def validate_returns_significance(
             "observed_sharpe": 0.0,
             "observed_return_mean": round(float(np.mean(d_rets)), 6) if t_count > 0 else 0.0,
             "observed_max_drawdown": 0.0,
+            "risk_free_basis": rf_basis,
             "is_statistically_significant": False,
         }
         json.dumps(res, allow_nan=False)
@@ -112,13 +194,17 @@ def validate_returns_significance(
 
     if t_count >= 30:
         observed_ret_mean = round(float(np.mean(d_rets)), 6)
-        obs_s = float(np.sqrt(252.0) * np.mean(d_rets) / (d_std + 1e-12))
+        obs_s = float(np.sqrt(252.0) * np.mean(e_rets) / (e_std + 1e-12))
         observed_sharpe = round(obs_s, 4)
 
-        # 3.1 Rademacher 符號翻轉檢定
-        # 有限對數日報酬 z_t = ln(1 + max(r_t, -0.999999))
-        clamped_d = np.maximum(d_rets, -0.999999)
-        z = np.log1p(clamped_d)
+        # 3.1 Rademacher 符號翻轉檢定 (單尾上界 H1: mean > 0)
+        if risk_free_returns is not None:
+            # 超額報酬可能接近或低於 -1，直接以簡單超額報酬進行符號翻轉避免 log1p 定義域錯誤
+            z = e_rets
+        else:
+            # 有限對數日報酬 z_t = ln(1 + max(r_t, -0.999999))
+            clamped_d = np.maximum(d_rets, -0.999999)
+            z = np.log1p(clamped_d)
         z_mean = np.mean(z)
         z_std = np.std(z, ddof=1)
 
@@ -135,8 +221,11 @@ def validate_returns_significance(
             p_val = (1.0 + np.sum(t_sims >= t_obs)) / (b_bootstrap + 1.0)
             p_value_return = round(float(p_val), 4)
 
-        # 3.2 Circular Block Bootstrap for Sharpe CI
-        block_len = max(5, int(math.floor(t_count ** (1.0 / 3.0))))
+        # 3.2 Circular Block Bootstrap for Sharpe CI (採同一超額報酬序列 e_rets)
+        if block_length is None:
+            block_len = max(5, int(math.floor(t_count ** (1.0 / 3.0))))
+        else:
+            block_len = max(1, min(t_count, int(block_length)))
         n_blocks = int(math.ceil(t_count / block_len))
         boot_sharpes = np.zeros(b_bootstrap, dtype=np.float64)
 
@@ -146,7 +235,7 @@ def validate_returns_significance(
             for s_idx in start_indices:
                 for offset in range(block_len):
                     sample_indices.append((s_idx + offset) % t_count)
-            sample_rets = d_rets[sample_indices[:t_count]]
+            sample_rets = e_rets[sample_indices[:t_count]]
 
             s_std = np.std(sample_rets, ddof=1)
             if s_std <= 1e-12:
@@ -199,6 +288,8 @@ def validate_returns_significance(
         "daily_sample_count": t_count,
         "trade_sample_count": m_count,
         "p_value_return": p_value_return,
+        "p_value_return_one_sided_rademacher": p_value_return,
+        "rademacher_tail": "one_sided_upper",
         "p_value_max_drawdown": p_value_max_drawdown,
         "mc_95_worst_drawdown": mc_95_worst_drawdown,
         "sharpe_ci_low": sharpe_ci_low,
@@ -206,6 +297,7 @@ def validate_returns_significance(
         "observed_sharpe": observed_sharpe,
         "observed_return_mean": observed_ret_mean,
         "observed_max_drawdown": observed_max_drawdown,
+        "risk_free_basis": rf_basis,
         "is_statistically_significant": is_sig,
     }
 

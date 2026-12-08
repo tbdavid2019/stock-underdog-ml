@@ -194,6 +194,21 @@ graph TD
 * **多源訊號一致度卡 (Multi-Source Signal Alignment)**：聚合時序模型、籌碼、30日情報姿態與前沿雷達。
 * **公開個股 SEO 檔案與動態 Sitemap**：`/s/{ticker}` 免登入 SSR 頁面、安全防禦 XSS 之結構化 JSON-LD、`/sitemap.xml` 與 `/robots.txt`。
 
+### 17. 📊 防作弊投組回測證明與多策略模擬盤閉環 (PIT Portfolio Backtest & Paper Loop)
+* **雙軌 PIT 歷史回補與免費外部訊號 (`scripts/backfill_backtest_bars.py`, `data/sec_edgar_pit.py`, `data/mops_pit.py`)**：
+  - 支援台股（TWD，基準 `0050.TW`/`^TWII`）與美股（USD，基準 `SPY`）多年期雙軌日 K 寫入 append-only `backtest_daily_bars`（未還原價專供撮合與稅費估值，還原因子專供訊號與 ATR，嚴防股息雙計），並整合 FRED 利率／匯率／`HYG_IEF_PRICE_RATIO`、SEC EDGAR（XBRL + 8-K）與台股 MOPS（次日開盤可用月營收 + 第 4 條黑天鵝款次白名單）。
+* **可調參數因子引擎與基礎模型同台 PK (`backtest/signal_engine.py`, `backtest/portfolio_backtest.py`)**：
+  - 支援凍結雜湊 `StrategySpec`（`config_sha256`）、4 重系統化出場（持有期到期、排名跌出、ATR 移動停損、單一權威 Kill-Switch）＋ ADMM 原生強制零權重、Purged + Embargoed Walk-Forward、參數穩定度網格（Bonferroni/BH-FDR 校正）與多資金規模容量壓力掃描（Capacity Sweep）。
+  - 強制輸出四項正交防作弊旗標（`no_pretraining_contamination`、`no_oos_parameter_selection`、`no_survivorship_bias`、`no_lookahead_verified`），並對齊 Newey-West HAC CAPM 年化 Alpha、Beta、IR 與超額報酬 Sharpe 95% Bootstrap CI。
+  - **重要限制**：免費日線來源未涵蓋完整歷史已下市股時，報告預設標記 `report_tier: "exploratory_survivorship_biased_replay"`（`no_survivorship_bias: false`）；無開盤競價量時可顯式啟用決策前 20 日均量中位數保守折算（`capacity_basis: "adv_proxy"`）。
+* **崩潰恢復模擬調倉、唯讀 API 與前端「回測證明 & 模擬盤」分頁 (`backtest/paper_rebalancer.py`, `api/routes/paper.py`, `tab_backtest_paper.html`)**：
+  - 支援凍結回測參數綁定至獨立 `account_id` 進行共用合約每日模擬調倉（含防竄改雜湊驗算與中斷恢復冪等），並透過唯讀 API 與前端新分頁視覺化檢視四大證明 KPI、防作弊燈號、淨值 vs 大盤圖、容量衰退表、同台 PK 表與模擬帳戶明細（嚴格唯讀、不接真實券商下單）。
+  ```bash
+  python scripts/backfill_backtest_bars.py --market ALL --years 5
+  python scripts/run_portfolio_backtest.py --mode single --market TW --capacity-mode adv_proxy
+  python scripts/run_paper_rebalance.py --account-id tw_factor_v1 --decision-session 2026-11-04
+  ```
+
 ### 16. ⏰ 盤前買進決策排程與純股市數據庫 (Pre-Market Schedule & Raw Data Warehouse)
 本系統核心定位為**「開盤前的進場買進指南（Pre-Market Buy Guide）」**，所有計算與數據抓取均嚴格在市場開盤前完成，並透過 `--market auto` 實施智慧時段防護（白天專注台股、夜間專注美股，非手動指定全市場時杜絕資源浪費）：
 

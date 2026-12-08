@@ -177,6 +177,128 @@ class TestTurnoverOptimizer(unittest.TestCase):
         # The optimized portfolio should achieve a better (lower) objective than the initial equal weights
         self.assertLess(obj(w_opt_vec), obj(w_prev_vec))
 
+    def test_forced_zero_tickers_main_admm_path(self):
+        mu = {"A": 0.05, "B": 0.01, "C": 0.02, "D": 0.015}
+        w_prev = {"A": 0.25, "B": 0.10, "C": 0.10, "D": 0.10}
+        sector_map = {"A": "tech", "B": "tech", "C": "fin", "D": "fin"}
+        res = optimize_portfolio_weights_admm(
+            expected_returns=mu,
+            current_weights=w_prev,
+            sector_map=sector_map,
+            max_single_weight=0.30,
+            max_sector_weight=0.40,
+            max_total_weight=0.80,
+            gamma_buy=0.0015,
+            gamma_sell=0.0045,
+            forced_zero_tickers={"A"},
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(res["solver_status"], ["converged", "max_iterations_feasible"])
+        self.assertEqual(res["weights"]["A"], 0.0)
+        self.assertEqual(res["optimal_weights"]["A"], 0.0)
+        self.assertGreaterEqual(res["sell_turnover"], 0.25 - 1e-6)
+        json.dumps(res, allow_nan=False)
+
+    def test_forced_zero_tickers_early_exit_fallback_paths(self):
+        short_history = np.random.normal(0.001, 0.02, size=(10, 3))
+        mu = {"A": 0.02, "B": 0.01, "C": 0.01}
+
+        # Case 1: remaining sum <= max_total_weight -> do NOT scale remaining weights up
+        w_prev_low = {"A": 0.20, "B": 0.15, "C": 0.15}
+        res_low = optimize_portfolio_weights_admm(
+            expected_returns=mu,
+            returns_history=short_history,
+            current_weights=w_prev_low,
+            max_single_weight=0.30,
+            max_total_weight=0.80,
+            forced_zero_tickers={"A"},
+        )
+        self.assertEqual(res_low["status"], "insufficient_history_fallback")
+        self.assertEqual(res_low["solver_status"], "fallback_hold_previous")
+        self.assertEqual(res_low["weights"]["A"], 0.0)
+        self.assertEqual(res_low["weights"]["B"], 0.15)
+        self.assertEqual(res_low["weights"]["C"], 0.15)
+        self.assertAlmostEqual(res_low["sell_turnover"], 0.20, places=6)
+
+        # Case 2: remaining sum > max_total_weight -> scale remaining down without pushing forced zero > 0
+        w_prev_high = {"A": 0.20, "B": 0.40, "C": 0.40}
+        res_high = optimize_portfolio_weights_admm(
+            expected_returns=mu,
+            returns_history=short_history,
+            current_weights=w_prev_high,
+            max_single_weight=0.50,
+            max_total_weight=0.60,
+            forced_zero_tickers={"A"},
+        )
+        self.assertEqual(res_high["solver_status"], "fallback_hold_previous")
+        self.assertEqual(res_high["weights"]["A"], 0.0)
+        self.assertLessEqual(sum(res_high["weights"].values()), 0.60 + 1e-8)
+        self.assertAlmostEqual(res_high["weights"]["B"], 0.30, places=6)
+        self.assertAlmostEqual(res_high["weights"]["C"], 0.30, places=6)
+
+        # Case 3: non-finite expected returns -> holds previous weights (with forced zero ticker=0.0)
+        res_nan = optimize_portfolio_weights_admm(
+            expected_returns={"A": 0.01, "B": float("nan"), "C": 0.02},
+            current_weights=w_prev_low,
+            max_single_weight=0.30,
+            forced_zero_tickers={"A"},
+        )
+        self.assertEqual(res_nan["status"], "degenerate_input_non_finite")
+        self.assertEqual(res_nan["solver_status"], "degenerate_input_non_finite_hold_previous")
+        self.assertEqual(res_nan["weights"]["A"], 0.0)
+        self.assertAlmostEqual(res_nan["weights"]["B"], 0.15, places=6)
+        self.assertAlmostEqual(res_nan["weights"]["C"], 0.15, places=6)
+        self.assertAlmostEqual(res_nan["sell_turnover"], 0.20, places=6)
+        json.dumps(res_nan, allow_nan=False)
+
+        # Case 4: empty assets -> solver_status populated
+        res_empty = optimize_portfolio_weights_admm(expected_returns=[], forced_zero_tickers={"A"})
+        self.assertEqual(res_empty["status"], "error_empty_assets")
+        self.assertEqual(res_empty["solver_status"], "error")
+
+    def test_single_asset_forced_zero(self):
+        rets = np.random.default_rng(42).normal(0.001, 0.01, size=(40, 1))
+        res = optimize_portfolio_weights_admm(
+            expected_returns={"ONLY": 0.02},
+            returns_history=rets,
+            current_weights={"ONLY": 0.10},
+            forced_zero_tickers={"ONLY"},
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["weights"]["ONLY"], 0.0)
+        self.assertEqual(res["cash_weight"], 1.0)
+
+    def test_forced_zero_z1_anchor_converges_cleanly_under_high_sell_penalty(self):
+        mu = {"A": 0.05, "B": 0.02, "C": 0.02}
+        w_prev = {"A": 0.25, "B": 0.10, "C": 0.10}
+        res = optimize_portfolio_weights_admm(
+            expected_returns=mu,
+            current_weights=w_prev,
+            gamma_buy=0.01,
+            gamma_sell=0.50,
+            max_single_weight=0.30,
+            max_total_weight=0.80,
+            forced_zero_tickers={"A"},
+            max_iter=500,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["solver_status"], "converged")
+        self.assertEqual(res["weights"]["A"], 0.0)
+        self.assertAlmostEqual(res["sell_turnover"], 0.25, places=6)
+
+    def test_invalid_covariance_matrix_surfaces_identity_fallback(self):
+        mu = {"A": 0.01, "B": 0.02}
+        bad_cov = np.array([[0.01, float("nan")], [0.0, 0.01]])
+        res = optimize_portfolio_weights_admm(
+            expected_returns=mu,
+            cov_matrix=bad_cov,
+            max_single_weight=0.5,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["covariance_fallback"], "identity")
+        self.assertEqual(res["solver_status"], "fallback_identity_covariance")
+        json.dumps(res, allow_nan=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ from typing import Optional, Dict, Any, List, Tuple
 from fastapi import FastAPI, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, FileResponse
-from api.routes import predictions, macro, stats, market, decision, earnings_call, podcast, discovery, industry_chain, performance, watchlist, risk
+from api.routes import predictions, macro, stats, market, decision, earnings_call, podcast, discovery, industry_chain, performance, watchlist, risk, paper
 from api.schemas import HealthResponse
 from data.duckdb_manager import DuckDBManager
 from core.version import APP_VERSION
@@ -95,6 +95,7 @@ app.include_router(industry_chain.router, prefix="/api/v1")
 app.include_router(watchlist.router, prefix="/api/v1")
 app.include_router(watchlist.alerts_router, prefix="/api/v1")
 app.include_router(risk.router, prefix="/api/v1")
+app.include_router(paper.router, prefix="/api/v1")
 
 STATIC_ASSET_DIR = os.path.join(os.path.dirname(__file__), "static")
 TEMPLATES_DIR = os.path.join(os.path.dirname(__file__), "templates")

@@ -652,6 +652,175 @@ class DuckDBManager:
                     PRIMARY KEY (ticker, revenue_ym)
                 );
                 CREATE INDEX IF NOT EXISTS idx_tw_rev_ticker_ym ON tw_monthly_revenue (ticker, revenue_ym DESC);
+
+                -- ================= Dual-Track Backtest & PIT Tables =================
+                CREATE TABLE IF NOT EXISTS backtest_daily_bars (
+                    market VARCHAR NOT NULL,
+                    ticker VARCHAR NOT NULL,
+                    date DATE NOT NULL,
+                    vintage_id VARCHAR NOT NULL,
+                    raw_open DOUBLE NOT NULL,
+                    raw_high DOUBLE NOT NULL,
+                    raw_low DOUBLE NOT NULL,
+                    raw_close DOUBLE NOT NULL,
+                    adj_close DOUBLE NOT NULL,
+                    adj_factor DOUBLE NOT NULL,
+                    volume_shares BIGINT NOT NULL,
+                    open_volume_shares BIGINT,
+                    split_ratio DOUBLE DEFAULT 1.0,
+                    cash_dividend DOUBLE DEFAULT 0.0,
+                    currency VARCHAR NOT NULL,
+                    source VARCHAR NOT NULL,
+                    available_at TIMESTAMPTZ NOT NULL,
+                    ingested_at TIMESTAMPTZ NOT NULL,
+                    delisted_date DATE,
+                    delist_return DOUBLE,
+                    PRIMARY KEY (market, ticker, date, vintage_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_backtest_daily_bars_mkt_tk_dt ON backtest_daily_bars (market, ticker, date);
+
+                CREATE TABLE IF NOT EXISTS sec_edgar_pit_facts (
+                    ticker VARCHAR NOT NULL,
+                    cik VARCHAR NOT NULL,
+                    concept VARCHAR NOT NULL,
+                    fiscal_period VARCHAR NOT NULL,
+                    form VARCHAR NOT NULL,
+                    unit VARCHAR NOT NULL,
+                    value DOUBLE NOT NULL,
+                    filed_date DATE NOT NULL,
+                    available_at TIMESTAMPTZ NOT NULL,
+                    ingested_at TIMESTAMPTZ NOT NULL,
+                    accession_no VARCHAR NOT NULL,
+                    PRIMARY KEY (ticker, concept, fiscal_period, unit, accession_no)
+                );
+
+                CREATE TABLE IF NOT EXISTS sec_edgar_pit_events (
+                    ticker VARCHAR NOT NULL,
+                    cik VARCHAR NOT NULL,
+                    accession_no VARCHAR NOT NULL,
+                    form VARCHAR NOT NULL,
+                    item_code VARCHAR NOT NULL,
+                    acceptance_ts_utc TIMESTAMPTZ NOT NULL,
+                    available_at TIMESTAMPTZ NOT NULL,
+                    ingested_at TIMESTAMPTZ NOT NULL,
+                    is_black_swan BOOLEAN NOT NULL,
+                    PRIMARY KEY (accession_no, item_code)
+                );
+
+                CREATE TABLE IF NOT EXISTS mops_pit_revenue (
+                    ticker VARCHAR NOT NULL,
+                    revenue_ym VARCHAR NOT NULL,
+                    revenue DOUBLE NOT NULL,
+                    yoy_pct DOUBLE,
+                    published_date DATE NOT NULL,
+                    available_at TIMESTAMPTZ NOT NULL,
+                    ingested_at TIMESTAMPTZ NOT NULL,
+                    revision_seq INTEGER NOT NULL,
+                    PRIMARY KEY (ticker, revenue_ym, revision_seq)
+                );
+
+                CREATE TABLE IF NOT EXISTS mops_pit_events (
+                    ticker VARCHAR NOT NULL,
+                    event_id VARCHAR NOT NULL,
+                    revision_seq INTEGER NOT NULL,
+                    clause_code VARCHAR NOT NULL,
+                    headline VARCHAR NOT NULL,
+                    available_at TIMESTAMPTZ NOT NULL,
+                    ingested_at TIMESTAMPTZ NOT NULL,
+                    is_black_swan BOOLEAN NOT NULL,
+                    PRIMARY KEY (event_id, revision_seq)
+                );
+
+                CREATE TABLE IF NOT EXISTS backtest_runs (
+                    run_id VARCHAR PRIMARY KEY,
+                    parent_run_id VARCHAR,
+                    sweep_id VARCHAR,
+                    fold_id VARCHAR,
+                    trial_id VARCHAR,
+                    market VARCHAR NOT NULL,
+                    currency VARCHAR NOT NULL,
+                    strategy_name VARCHAR NOT NULL,
+                    run_type VARCHAR NOT NULL,
+                    report_tier VARCHAR NOT NULL,
+                    status VARCHAR NOT NULL,
+                    vintage_id VARCHAR,
+                    data_snapshot_sha256 VARCHAR NOT NULL,
+                    code_version VARCHAR NOT NULL,
+                    cost_schedule_version VARCHAR NOT NULL,
+                    no_pretraining_contamination BOOLEAN NOT NULL,
+                    no_oos_parameter_selection BOOLEAN NOT NULL,
+                    no_survivorship_bias BOOLEAN NOT NULL,
+                    no_lookahead_verified BOOLEAN NOT NULL,
+                    trials_tested INTEGER NOT NULL DEFAULT 1,
+                    capacity_basis VARCHAR,
+                    risk_free_basis VARCHAR,
+                    config_sha256 VARCHAR NOT NULL,
+                    config_json VARCHAR NOT NULL,
+                    summary_json VARCHAR NOT NULL,
+                    equity_curve_json VARCHAR,
+                    trades_json VARCHAR,
+                    created_at TIMESTAMPTZ NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS backtest_run_segments (
+                    run_id VARCHAR NOT NULL,
+                    segment_name VARCHAR NOT NULL,
+                    start_date DATE,
+                    end_date DATE,
+                    pretraining_contaminated BOOLEAN NOT NULL,
+                    signal_coverage_ratio DOUBLE,
+                    summary_json VARCHAR NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (run_id, segment_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS paper_account_bindings (
+                    account_id VARCHAR PRIMARY KEY,
+                    market VARCHAR NOT NULL,
+                    currency VARCHAR NOT NULL,
+                    strategy_name VARCHAR NOT NULL,
+                    config_sha256 VARCHAR NOT NULL,
+                    source_run_id VARCHAR,
+                    frozen_config_json VARCHAR NOT NULL,
+                    bound_at TIMESTAMPTZ NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS paper_position_risk_state (
+                    account_id VARCHAR NOT NULL,
+                    ticker VARCHAR NOT NULL,
+                    entry_session DATE NOT NULL,
+                    peak_adj_close DOUBLE NOT NULL,
+                    atr_value DOUBLE,
+                    pending_mandatory_exit BOOLEAN NOT NULL DEFAULT FALSE,
+                    updated_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (account_id, ticker)
+                );
+
+                CREATE TABLE IF NOT EXISTS paper_account_risk_state (
+                    account_id VARCHAR PRIMARY KEY,
+                    peak_equity DOUBLE NOT NULL,
+                    kill_switch_active BOOLEAN NOT NULL DEFAULT FALSE,
+                    trigger_reason VARCHAR,
+                    triggered_at TIMESTAMPTZ,
+                    cooldown_until_session DATE,
+                    manual_reset_by VARCHAR,
+                    manual_reset_at TIMESTAMPTZ,
+                    updated_at TIMESTAMPTZ NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS paper_rebalance_intents (
+                    intent_id VARCHAR PRIMARY KEY,
+                    account_id VARCHAR NOT NULL,
+                    decision_session DATE NOT NULL,
+                    config_sha256 VARCHAR NOT NULL,
+                    vintage_id VARCHAR,
+                    cost_schedule_version VARCHAR NOT NULL,
+                    planned_executions_json VARCHAR NOT NULL,
+                    status VARCHAR NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    completed_at TIMESTAMPTZ,
+                    UNIQUE (account_id, decision_session)
+                );
                 """);
 
                 # Schema migration for existing installations
@@ -5914,6 +6083,504 @@ class DuckDBManager:
             if rev or evs:
                 out[t] = MOPSFetcher.build_factor_summary(rev, evs)
         return out
+
+    # ==================== Dual-Track PIT Backtest Daily Bars ====================
+
+    @staticmethod
+    def _parse_tz_aware_utc(ts_val: Any, field_name: str = "timestamp") -> datetime.datetime:
+        """Parse timezone-aware datetime or ISO-8601 string and convert to UTC; reject naive timestamps."""
+        if ts_val is None:
+            raise ValueError(f"{field_name} is required and must be timezone-aware")
+        if isinstance(ts_val, datetime.datetime):
+            dt = ts_val
+        elif isinstance(ts_val, datetime.date):
+            raise ValueError(f"{field_name} must be a timezone-aware datetime, not date")
+        elif isinstance(ts_val, str):
+            text = ts_val.strip()
+            if not text:
+                raise ValueError(f"{field_name} must not be empty")
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            dt = datetime.datetime.fromisoformat(text)
+        else:
+            raise ValueError(f"Unsupported {field_name} type: {type(ts_val).__name__}")
+        if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+            raise ValueError(f"{field_name} must be timezone-aware (naive timestamps are rejected)")
+        return dt.astimezone(datetime.timezone.utc)
+
+    @staticmethod
+    def _parse_pit_date(date_val: Any, field_name: str = "date") -> datetime.date:
+        """Parse date, datetime, or YYYY-MM-DD string into datetime.date."""
+        if date_val is None:
+            raise ValueError(f"{field_name} is required")
+        if isinstance(date_val, datetime.datetime):
+            return date_val.date()
+        if isinstance(date_val, datetime.date):
+            return date_val
+        if isinstance(date_val, str):
+            text = date_val.strip()[:10]
+            if not text:
+                raise ValueError(f"{field_name} must not be empty")
+            return datetime.date.fromisoformat(text)
+        raise ValueError(f"Unsupported {field_name} type: {type(date_val).__name__}")
+
+    @staticmethod
+    def _require_finite_float(
+        val: Any,
+        field_name: str,
+        *,
+        positive: bool = False,
+        non_negative: bool = False,
+    ) -> float:
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"{field_name} must be a finite number")
+        try:
+            f = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field_name} must be a finite number: {val!r}") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"{field_name} must be finite: {val!r}")
+        if positive and f <= 0.0:
+            raise ValueError(f"{field_name} must be > 0: {f}")
+        if non_negative and f < 0.0:
+            raise ValueError(f"{field_name} must be >= 0: {f}")
+        return f
+
+    @staticmethod
+    def _require_int_val(val: Any, field_name: str, *, non_negative: bool = True) -> int:
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"{field_name} must be an integer")
+        try:
+            f = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field_name} must be an integer: {val!r}") from exc
+        if not math.isfinite(f) or f != int(f):
+            raise ValueError(f"{field_name} must be a finite integer: {val!r}")
+        i = int(f)
+        if non_negative and i < 0:
+            raise ValueError(f"{field_name} must be >= 0: {i}")
+        return i
+
+    @classmethod
+    def _normalize_backtest_bar_row(cls, row: Dict[str, Any]) -> Dict[str, Any]:
+        market = str(row.get("market") or "").strip().upper()
+        ticker = str(row.get("ticker") or "").strip().upper()
+        vintage_id = str(row.get("vintage_id") or "").strip()
+        if not market or not ticker or not vintage_id:
+            raise ValueError("market, ticker, and vintage_id are required")
+
+        bar_date = cls._parse_pit_date(row.get("date"), "date")
+        raw_open = cls._require_finite_float(row.get("raw_open"), "raw_open", positive=True)
+        raw_high = cls._require_finite_float(row.get("raw_high"), "raw_high", positive=True)
+        raw_low = cls._require_finite_float(row.get("raw_low"), "raw_low", positive=True)
+        raw_close = cls._require_finite_float(row.get("raw_close"), "raw_close", positive=True)
+        if not (raw_high >= raw_low > 0.0 and raw_low <= raw_open <= raw_high and raw_low <= raw_close <= raw_high):
+            raise ValueError(
+                f"Invalid OHLC bounds for {ticker} {bar_date}: "
+                f"raw_open={raw_open}, raw_high={raw_high}, raw_low={raw_low}, raw_close={raw_close}"
+            )
+        adj_close = cls._require_finite_float(row.get("adj_close"), "adj_close", positive=True)
+
+        expected_adj_factor = adj_close / raw_close
+        adj_factor_val = row.get("adj_factor")
+        if adj_factor_val is None:
+            adj_factor = expected_adj_factor
+        else:
+            adj_factor = cls._require_finite_float(adj_factor_val, "adj_factor", positive=True)
+            if not math.isclose(adj_factor, expected_adj_factor, rel_tol=1e-4, abs_tol=0.0):
+                raise ValueError(
+                    f"adj_factor ({adj_factor}) inconsistent with adj_close / raw_close ({expected_adj_factor}) "
+                    f"for {ticker} {bar_date}"
+                )
+
+        volume_shares = cls._require_int_val(row.get("volume_shares"), "volume_shares", non_negative=True)
+        open_vol_raw = row.get("open_volume_shares")
+        open_volume_shares = (
+            cls._require_int_val(open_vol_raw, "open_volume_shares", non_negative=True)
+            if open_vol_raw is not None and not (isinstance(open_vol_raw, float) and math.isnan(open_vol_raw))
+            else None
+        )
+
+        split_raw = row.get("split_ratio")
+        split_ratio = (
+            cls._require_finite_float(split_raw, "split_ratio", positive=True)
+            if split_raw is not None
+            else 1.0
+        )
+        div_raw = row.get("cash_dividend")
+        cash_dividend = (
+            cls._require_finite_float(div_raw, "cash_dividend", non_negative=True)
+            if div_raw is not None
+            else 0.0
+        )
+
+        currency = str(row.get("currency") or "").strip().upper()
+        if not currency:
+            currency = "TWD" if market == "TW" else ("USD" if market == "US" else "")
+        if not currency:
+            raise ValueError("currency is required")
+
+        source = str(row.get("source") or "").strip()
+        if not source:
+            raise ValueError("source is required")
+
+        available_at = cls._parse_tz_aware_utc(row.get("available_at"), "available_at")
+        ingested_at = cls._parse_tz_aware_utc(row.get("ingested_at"), "ingested_at")
+
+        delisted_raw = row.get("delisted_date")
+        delisted_date = cls._parse_pit_date(delisted_raw, "delisted_date") if delisted_raw is not None else None
+        delist_ret_raw = row.get("delist_return")
+        delist_return = (
+            cls._require_finite_float(delist_ret_raw, "delist_return")
+            if delist_ret_raw is not None and not (isinstance(delist_ret_raw, float) and math.isnan(delist_ret_raw))
+            else None
+        )
+
+        return {
+            "market": market,
+            "ticker": ticker,
+            "date": bar_date,
+            "vintage_id": vintage_id,
+            "raw_open": raw_open,
+            "raw_high": raw_high,
+            "raw_low": raw_low,
+            "raw_close": raw_close,
+            "adj_close": adj_close,
+            "adj_factor": adj_factor,
+            "volume_shares": volume_shares,
+            "open_volume_shares": open_volume_shares,
+            "split_ratio": split_ratio,
+            "cash_dividend": cash_dividend,
+            "currency": currency,
+            "source": source,
+            "available_at": available_at,
+            "ingested_at": ingested_at,
+            "delisted_date": delisted_date,
+            "delist_return": delist_return,
+        }
+
+    @staticmethod
+    def _backtest_bar_payload_matches(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+        """Compare two normalized backtest bar payloads (including UTC-normalized ingested_at)."""
+        float_fields = (
+            "raw_open", "raw_high", "raw_low", "raw_close",
+            "adj_close", "adj_factor", "split_ratio", "cash_dividend",
+        )
+        for field in float_fields:
+            if not math.isclose(float(a[field]), float(b[field]), rel_tol=1e-9, abs_tol=1e-9):
+                return False
+
+        if int(a["volume_shares"]) != int(b["volume_shares"]):
+            return False
+        if a["open_volume_shares"] != b["open_volume_shares"]:
+            return False
+        if a["currency"] != b["currency"] or a["source"] != b["source"]:
+            return False
+        if a["available_at"] != b["available_at"]:
+            return False
+        if a["ingested_at"] != b["ingested_at"]:
+            return False
+        if a["delisted_date"] != b["delisted_date"]:
+            return False
+
+        da, db_val = a["delist_return"], b["delist_return"]
+        if (da is None) != (db_val is None):
+            return False
+        if da is not None and not math.isclose(float(da), float(db_val), rel_tol=1e-9, abs_tol=1e-9):
+            return False
+        return True
+
+    def append_backtest_daily_bars(self, rows: List[Dict[str, Any]]) -> int:
+        """Append-only write to backtest_daily_bars.
+
+        - Identical payload (including UTC-normalized ingested_at) under existing PK
+          (market, ticker, date, vintage_id) is skipped idempotently.
+        - Conflicting payload (including differing ingested_at) under existing PK
+          fails closed with ValueError (never silently skipped or replaced).
+        """
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        if not rows:
+            return 0
+
+        deduped: Dict[Tuple[str, str, datetime.date, str], Dict[str, Any]] = {}
+        for raw_row in rows:
+            norm = self._normalize_backtest_bar_row(raw_row)
+            pk = (norm["market"], norm["ticker"], norm["date"], norm["vintage_id"])
+            if pk in deduped:
+                if not self._backtest_bar_payload_matches(deduped[pk], norm):
+                    raise ValueError(f"Conflicting duplicate row in batch for backtest_daily_bars PK={pk}")
+                continue
+            deduped[pk] = norm
+
+        unique_rows = list(deduped.values())
+        cols = [
+            "market", "ticker", "date", "vintage_id",
+            "raw_open", "raw_high", "raw_low", "raw_close",
+            "adj_close", "adj_factor", "volume_shares", "open_volume_shares",
+            "split_ratio", "cash_dividend", "currency", "source",
+            "available_at", "ingested_at", "delisted_date", "delist_return",
+        ]
+        incoming_df = pd.DataFrame(unique_rows)[cols]
+
+        with self._write_lock():
+            for attempt in range(3):
+                try:
+                    with self._get_connection(read_only=False) as con:
+                        con.register("temp_incoming_bt_bars_df", incoming_df)
+                        try:
+                            existing = con.execute("""
+                                SELECT b.market, b.ticker, b.date, b.vintage_id,
+                                       b.raw_open, b.raw_high, b.raw_low, b.raw_close,
+                                       b.adj_close, b.adj_factor, b.volume_shares, b.open_volume_shares,
+                                       b.split_ratio, b.cash_dividend, b.currency, b.source,
+                                       b.available_at, b.ingested_at, b.delisted_date, b.delist_return
+                                FROM backtest_daily_bars b
+                                INNER JOIN temp_incoming_bt_bars_df t
+                                  ON b.market = CAST(t.market AS VARCHAR)
+                                 AND b.ticker = CAST(t.ticker AS VARCHAR)
+                                 AND b.date = CAST(t.date AS DATE)
+                                 AND b.vintage_id = CAST(t.vintage_id AS VARCHAR);
+                            """).fetchall()
+                        finally:
+                            con.unregister("temp_incoming_bt_bars_df")
+
+                        skip_keys = set()
+                        for ex in existing:
+                            ex_date = ex[2].date() if isinstance(ex[2], datetime.datetime) else ex[2]
+                            ex_delist_date = ex[18].date() if isinstance(ex[18], datetime.datetime) else ex[18]
+                            pk = (ex[0], ex[1], ex_date, ex[3])
+                            ex_avail = self._parse_tz_aware_utc(ex[16], "available_at")
+                            ex_ingest = self._parse_tz_aware_utc(ex[17], "ingested_at")
+                            ex_dict = {
+                                "raw_open": float(ex[4]),
+                                "raw_high": float(ex[5]),
+                                "raw_low": float(ex[6]),
+                                "raw_close": float(ex[7]),
+                                "adj_close": float(ex[8]),
+                                "adj_factor": float(ex[9]),
+                                "volume_shares": int(ex[10]),
+                                "open_volume_shares": int(ex[11]) if ex[11] is not None else None,
+                                "split_ratio": float(ex[12]) if ex[12] is not None else 1.0,
+                                "cash_dividend": float(ex[13]) if ex[13] is not None else 0.0,
+                                "currency": ex[14],
+                                "source": ex[15],
+                                "available_at": ex_avail,
+                                "ingested_at": ex_ingest,
+                                "delisted_date": ex_delist_date,
+                                "delist_return": float(ex[19]) if ex[19] is not None else None,
+                            }
+                            inc_dict = deduped[pk]
+                            if not self._backtest_bar_payload_matches(ex_dict, inc_dict):
+                                raise ValueError(
+                                    f"Append-only conflict on backtest_daily_bars PK={pk}: "
+                                    "existing payload differs from incoming payload"
+                                )
+                            skip_keys.add(pk)
+
+                        to_insert = [
+                            r for r in unique_rows
+                            if (r["market"], r["ticker"], r["date"], r["vintage_id"]) not in skip_keys
+                        ]
+                        if not to_insert:
+                            return 0
+
+                        insert_df = pd.DataFrame(to_insert)[cols]
+                        con.register("temp_insert_bt_bars_df", insert_df)
+                        try:
+                            con.execute("""
+                                INSERT INTO backtest_daily_bars (
+                                    market, ticker, date, vintage_id,
+                                    raw_open, raw_high, raw_low, raw_close,
+                                    adj_close, adj_factor, volume_shares, open_volume_shares,
+                                    split_ratio, cash_dividend, currency, source,
+                                    available_at, ingested_at, delisted_date, delist_return
+                                )
+                                SELECT
+                                    CAST(market AS VARCHAR),
+                                    CAST(ticker AS VARCHAR),
+                                    CAST(date AS DATE),
+                                    CAST(vintage_id AS VARCHAR),
+                                    CAST(raw_open AS DOUBLE),
+                                    CAST(raw_high AS DOUBLE),
+                                    CAST(raw_low AS DOUBLE),
+                                    CAST(raw_close AS DOUBLE),
+                                    CAST(adj_close AS DOUBLE),
+                                    CAST(adj_factor AS DOUBLE),
+                                    CAST(volume_shares AS BIGINT),
+                                    CAST(open_volume_shares AS BIGINT),
+                                    CAST(split_ratio AS DOUBLE),
+                                    CAST(cash_dividend AS DOUBLE),
+                                    CAST(currency AS VARCHAR),
+                                    CAST(source AS VARCHAR),
+                                    CAST(available_at AS TIMESTAMPTZ),
+                                    CAST(ingested_at AS TIMESTAMPTZ),
+                                    CAST(delisted_date AS DATE),
+                                    CAST(delist_return AS DOUBLE)
+                                FROM temp_insert_bt_bars_df;
+                            """)
+                        finally:
+                            con.unregister("temp_insert_bt_bars_df")
+                        return len(to_insert)
+                except ValueError:
+                    raise
+                except duckdb.IOException as e:
+                    err_msg = str(e).lower()
+                    if ("conflicting lock" in err_msg or "could not set lock" in err_msg or "unique file handle" in err_msg) and attempt < 2:
+                        time.sleep(0.15 * (attempt + 1))
+                        continue
+                    raise
+        return 0
+
+    def _resolve_visible_vintage_on_con(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        mkt: str,
+        decision_utc: datetime.datetime,
+        mode: str = "live_pit",
+    ) -> Optional[str]:
+        if mode == "live_pit":
+            row = con.execute("""
+                SELECT vintage_id, MAX(ingested_at) AS max_ingested_at
+                FROM backtest_daily_bars
+                WHERE market = ? AND available_at <= ?
+                GROUP BY vintage_id
+                HAVING MAX(ingested_at) <= ?
+                ORDER BY max_ingested_at DESC, vintage_id DESC
+                LIMIT 1;
+            """, [mkt, decision_utc, decision_utc]).fetchone()
+        else:
+            row = con.execute("""
+                SELECT vintage_id, MAX(ingested_at) AS max_ingested_at
+                FROM backtest_daily_bars
+                WHERE market = ? AND available_at <= ?
+                GROUP BY vintage_id
+                ORDER BY max_ingested_at DESC, vintage_id DESC
+                LIMIT 1;
+            """, [mkt, decision_utc]).fetchone()
+        if not row:
+            return None
+        self._parse_tz_aware_utc(row[1], "ingested_at")
+        return str(row[0])
+
+    def resolve_visible_vintage(
+        self,
+        market: str,
+        decision_at: Union[datetime.datetime, str],
+        mode: str = "live_pit",
+    ) -> Optional[str]:
+        """Resolve a single consistent `vintage_id` for `market` visible <= `decision_at`."""
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        decision_utc = self._parse_tz_aware_utc(decision_at, "decision_at")
+        if mode not in ("replay_vintage_id", "live_pit"):
+            raise ValueError(f"Unsupported PIT query mode: {mode!r}")
+        mkt = str(market or "").strip().upper()
+        if not mkt:
+            raise ValueError("market is required")
+        with self._get_connection(read_only=True) as con:
+            return self._resolve_visible_vintage_on_con(con, mkt, decision_utc, mode=mode)
+
+    def query_backtest_daily_bars(
+        self,
+        market: str,
+        tickers: Optional[List[str]],
+        start_date: Union[datetime.date, str],
+        end_date: Union[datetime.date, str],
+        decision_at: Union[datetime.datetime, str],
+        mode: str = "replay_vintage_id",
+        vintage_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Query backtest_daily_bars under dual-mode PIT semantics.
+
+        - Requires timezone-aware `decision_at` (rejects naive timestamps with ValueError).
+        - `replay_vintage_id`: requires explicit `vintage_id` and filters `available_at <= decision_at`.
+        - `live_pit`: resolves ONE consistent market vintage (`MAX(ingested_at) <= decision_at`)
+          when `vintage_id` is None, and filters `available_at <= decision_at AND ingested_at <= decision_at`.
+        """
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        decision_utc = self._parse_tz_aware_utc(decision_at, "decision_at")
+        if mode not in ("replay_vintage_id", "live_pit"):
+            raise ValueError(f"Unsupported PIT query mode: {mode!r}")
+
+        mkt = str(market or "").strip().upper()
+        if not mkt:
+            raise ValueError("market is required")
+        start_d = self._parse_pit_date(start_date, "start_date")
+        end_d = self._parse_pit_date(end_date, "end_date")
+
+        target_vintage = str(vintage_id).strip() if vintage_id is not None else ""
+        if mode == "replay_vintage_id" and not target_vintage:
+            raise ValueError("explicit vintage_id is required in replay_vintage_id mode")
+
+        clean_tickers: Optional[List[str]] = None
+        if tickers is not None:
+            clean_tickers = [str(t).strip().upper() for t in tickers if str(t).strip()]
+            if not clean_tickers:
+                return []
+
+        with self._get_connection(read_only=True) as con:
+            if mode == "live_pit" and not target_vintage:
+                resolved = self._resolve_visible_vintage_on_con(con, mkt, decision_utc, mode="live_pit")
+                if not resolved:
+                    return []
+                target_vintage = resolved
+
+            where_parts = ["market = ?", "date >= ?", "date <= ?", "available_at <= ?", "vintage_id = ?"]
+            params: List[Any] = [mkt, start_d, end_d, decision_utc, target_vintage]
+
+            if mode == "live_pit":
+                where_parts.append("ingested_at <= ?")
+                params.append(decision_utc)
+
+            if clean_tickers is not None:
+                placeholders = ",".join("?" for _ in clean_tickers)
+                where_parts.append(f"ticker IN ({placeholders})")
+                params.extend(clean_tickers)
+
+            sql = f"""
+                SELECT market, ticker, date, vintage_id,
+                       raw_open, raw_high, raw_low, raw_close,
+                       adj_close, adj_factor, volume_shares, open_volume_shares,
+                       split_ratio, cash_dividend, currency, source,
+                       available_at, ingested_at, delisted_date, delist_return
+                FROM backtest_daily_bars
+                WHERE {' AND '.join(where_parts)}
+                ORDER BY ticker ASC, date ASC;
+            """
+            rows = con.execute(sql, params).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            row_date = r[2].date() if isinstance(r[2], datetime.datetime) else r[2]
+            delist_d = r[18].date() if isinstance(r[18], datetime.datetime) else r[18]
+            avail_dt = self._parse_tz_aware_utc(r[16], "available_at")
+            ingest_dt = self._parse_tz_aware_utc(r[17], "ingested_at")
+            out.append({
+                "market": r[0],
+                "ticker": r[1],
+                "date": row_date,
+                "vintage_id": r[3],
+                "raw_open": self._finite_float(r[4]),
+                "raw_high": self._finite_float(r[5]),
+                "raw_low": self._finite_float(r[6]),
+                "raw_close": self._finite_float(r[7]),
+                "adj_close": self._finite_float(r[8]),
+                "adj_factor": self._finite_float(r[9]),
+                "volume_shares": int(r[10]),
+                "open_volume_shares": int(r[11]) if r[11] is not None else None,
+                "split_ratio": self._finite_float(r[12]),
+                "cash_dividend": self._finite_float(r[13]),
+                "currency": r[14],
+                "source": r[15],
+                "available_at": avail_dt,
+                "ingested_at": ingest_dt,
+                "delisted_date": delist_d,
+                "delist_return": self._finite_float(r[19]),
+            })
+        return out
+
 
 
 

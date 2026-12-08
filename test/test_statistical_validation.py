@@ -99,6 +99,105 @@ class TestStatisticalValidation(unittest.TestCase):
         dd = _calc_max_drawdown(rets)
         self.assertAlmostEqual(dd, 0.20, places=4)
 
+    def test_strict_finite_rejects_non_finite_inputs(self):
+        valid_rets = [0.002] * 40
+        for bad_item in (None, float("nan"), float("inf"), float("-inf"), "not_a_number", True):
+            bad_daily = valid_rets[:20] + [bad_item] + valid_rets[21:]
+            res = validate_returns_significance(daily_returns=bad_daily, strict_finite=True)
+            self.assertEqual(res["status"], "invalid_non_finite_input")
+            self.assertFalse(res["is_statistically_significant"])
+            self.assertIsNone(res["p_value_return"])
+            self.assertIsNone(res["p_value_return_one_sided_rademacher"])
+            self.assertIsNone(res["sharpe_ci_low"])
+            self.assertIsNone(res["sharpe_ci_high"])
+            json.dumps(res, allow_nan=False)
+
+        # Non-finite in risk_free_returns must also fail closed when strict_finite=True
+        bad_rf = [0.0001] * 39 + [float("nan")]
+        res_rf = validate_returns_significance(
+            daily_returns=valid_rets,
+            risk_free_returns=bad_rf,
+            strict_finite=True,
+        )
+        self.assertEqual(res_rf["status"], "invalid_non_finite_input")
+        self.assertFalse(res_rf["is_statistically_significant"])
+
+        # Backward-compatible default strict_finite=False filters out non-finite elements
+        rng = np.random.default_rng(101)
+        mixed = rng.normal(0.015, 0.01, size=40).tolist()
+        mixed[5] = None
+        mixed[10] = float("nan")
+        res_lenient = validate_returns_significance(daily_returns=mixed)
+        self.assertEqual(res_lenient["status"], "ok")
+        self.assertEqual(res_lenient["daily_sample_count"], 38)
+
+    def test_risk_free_excess_alignment_and_length_mismatch(self):
+        rng = np.random.default_rng(55)
+        d_rets = rng.normal(0.0005, 0.005, size=80).tolist()
+        # Length mismatch raises ValueError
+        with self.assertRaises(ValueError):
+            validate_returns_significance(daily_returns=d_rets, risk_free_returns=[0.0001] * 79)
+
+        # High risk-free rate turns positive raw drift into negative excess Sharpe
+        rf_high = [0.0025] * 80
+        res = validate_returns_significance(
+            daily_returns=d_rets,
+            risk_free_returns=rf_high,
+            strict_finite=True,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["risk_free_basis"], "series")
+        self.assertEqual(res["rademacher_tail"], "one_sided_upper")
+        self.assertEqual(res["p_value_return"], res["p_value_return_one_sided_rademacher"])
+        self.assertLess(res["observed_sharpe"], 0.0)
+        self.assertGreater(res["p_value_return_one_sided_rademacher"], 0.5)
+        self.assertFalse(res["is_statistically_significant"])
+
+        # Zero excess variance (r_p == r_f every day even if r_f fluctuates)
+        varying_rf = rng.normal(0.0002, 0.0001, size=50).tolist()
+        res_zero_excess = validate_returns_significance(
+            daily_returns=varying_rf,
+            risk_free_returns=varying_rf,
+            strict_finite=True,
+        )
+        self.assertEqual(res_zero_excess["status"], "degenerate_zero_variance")
+        self.assertEqual(res_zero_excess["observed_sharpe"], 0.0)
+        self.assertEqual(res_zero_excess["p_value_return_one_sided_rademacher"], 1.0)
+
+    def test_excess_rademacher_avoids_log1p_domain_crash_and_custom_block_length(self):
+        rng = np.random.default_rng(77)
+        d_rets = rng.normal(-0.02, 0.01, size=50).tolist()
+        rf_rets = [0.001] * 50
+        # Inject an extreme excess return where r_p - r_f <= -1.0
+        d_rets[0] = -0.95
+        rf_rets[0] = 0.10  # e_0 = -1.05 <= -1.0
+
+        res = validate_returns_significance(
+            daily_returns=d_rets,
+            risk_free_returns=rf_rets,
+            block_length=15,
+            strict_finite=True,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertIsNotNone(res["p_value_return_one_sided_rademacher"])
+        json.dumps(res, allow_nan=False)
+
+        # Clamped block_length extremes (0 and > N) do not raise
+        res_clamp_low = validate_returns_significance(
+            daily_returns=d_rets,
+            risk_free_returns=rf_rets,
+            block_length=0,
+            strict_finite=True,
+        )
+        res_clamp_high = validate_returns_significance(
+            daily_returns=d_rets,
+            risk_free_returns=rf_rets,
+            block_length=999,
+            strict_finite=True,
+        )
+        self.assertEqual(res_clamp_low["status"], "ok")
+        self.assertEqual(res_clamp_high["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

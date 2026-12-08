@@ -24,9 +24,21 @@ def _json(value: Any) -> str:
         raise ValueError("payload must be strict JSON (finite numbers only)") from exc
 
 
-def _as_utc(value: str) -> dt.datetime:
-    parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
+def _as_utc(value: str | dt.datetime, *, reject_naive: bool = False) -> dt.datetime:
+    if isinstance(value, dt.datetime):
+        parsed = value
+    else:
+        if value is None or isinstance(value, (bool, dt.date)):
+            raise ValueError(f"invalid timestamp: {value!r}")
+        text = str(value).strip()
+        if not text:
+            raise ValueError("timestamp must not be empty")
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(text)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        if reject_naive:
+            raise ValueError(f"naive timestamp is rejected: {value!r}")
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.astimezone(dt.timezone.utc)
 
@@ -122,9 +134,11 @@ class ForecastStore:
             raise ValueError("forecast missing required fields: " + ", ".join(missing))
         if int(p["horizon"]) < 1:
             raise ValueError("horizon must be positive")
+        _as_utc(p["issued_at"], reject_naive=True)
         identity_fields = ("run_id", "ticker", "model_revision", "config_hash", "target_date", "horizon", "target_type", "feature_profile")
         fid = str(p.get("forecast_id") or self._identity("fc", {k: p[k] for k in identity_fields if k in p}))
         p["forecast_id"] = fid
+        created_utc = _as_utc(p["created_at"], reject_naive=True) if p.get("created_at") is not None else None
         encoded = _json(p)
         with self._lock(), self._connect() as con:
             if not con.execute("SELECT 1 FROM model_runs WHERE run_id=?", [str(p["run_id"])]).fetchone():
@@ -132,17 +146,23 @@ class ForecastStore:
             row = con.execute("SELECT payload_json FROM forecast_records WHERE forecast_id=?", [fid]).fetchone()
             if row and row[0] != encoded:
                 raise ValueError("forecast identity already exists with different immutable content")
-            con.execute("""INSERT OR IGNORE INTO forecast_records
-                (forecast_id,run_id,ticker,market,model_revision,target_date,horizon,issued_at,last_complete_bar,payload_json)
-                VALUES (?,?,?,?,?,?,?,?,?,?)""", [fid, str(p["run_id"]), str(p["ticker"]), str(p["market"]).upper(), str(p["model_revision"]),
-                 p["target_date"], int(p["horizon"]), str(p["issued_at"]), p["last_complete_bar"], encoded])
+            if created_utc is not None:
+                con.execute("""INSERT OR IGNORE INTO forecast_records
+                    (forecast_id,run_id,ticker,market,model_revision,target_date,horizon,issued_at,last_complete_bar,payload_json,created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", [fid, str(p["run_id"]), str(p["ticker"]), str(p["market"]).upper(), str(p["model_revision"]),
+                     p["target_date"], int(p["horizon"]), str(p["issued_at"]), p["last_complete_bar"], encoded, created_utc])
+            else:
+                con.execute("""INSERT OR IGNORE INTO forecast_records
+                    (forecast_id,run_id,ticker,market,model_revision,target_date,horizon,issued_at,last_complete_bar,payload_json)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""", [fid, str(p["run_id"]), str(p["ticker"]), str(p["market"]).upper(), str(p["model_revision"]),
+                     p["target_date"], int(p["horizon"]), str(p["issued_at"]), p["last_complete_bar"], encoded])
         return fid
 
     def record_forecasts_batch(self, forecasts: Sequence[Mapping[str, Any]]) -> list[str]:
         """批次持久化預測記錄，使用單一連線與單一鎖定，大幅降低連線開銷與檔案鎖競爭"""
         if not forecasts:
             return []
-        prepared: list[tuple[str, str, list[Any]]] = []
+        prepared: list[tuple[str, str, list[Any], dt.datetime | None]] = []
         required = ("run_id", "ticker", "market", "model_revision", "target_date", "horizon", "issued_at", "last_complete_bar", "prediction")
         identity_fields = ("run_id", "ticker", "model_revision", "config_hash", "target_date", "horizon", "target_type", "feature_profile")
         unique_run_ids = set()
@@ -162,6 +182,8 @@ class ForecastStore:
                 raise ValueError("forecast missing required fields: " + ", ".join(missing))
             if int(p["horizon"]) < 1:
                 raise ValueError("horizon must be positive")
+            _as_utc(p["issued_at"], reject_naive=True)
+            created_utc = _as_utc(p["created_at"], reject_naive=True) if p.get("created_at") is not None else None
             fid = str(p.get("forecast_id") or self._identity("fc", {k: p[k] for k in identity_fields if k in p}))
             p["forecast_id"] = fid
             encoded = _json(p)
@@ -171,7 +193,7 @@ class ForecastStore:
                 fid, r_id, str(p["ticker"]), str(p["market"]).upper(), str(p["model_revision"]),
                 p["target_date"], int(p["horizon"]), str(p["issued_at"]), p["last_complete_bar"], encoded
             ]
-            prepared.append((fid, encoded, params))
+            prepared.append((fid, encoded, params, created_utc))
 
         with self._lock(), self._connect() as con:
             for r_id in unique_run_ids:
@@ -179,13 +201,18 @@ class ForecastStore:
                     raise ValueError(f"forecast run_id does not exist: {r_id}")
             con.execute("BEGIN TRANSACTION")
             try:
-                for fid, encoded, params in prepared:
+                for fid, encoded, params, created_utc in prepared:
                     row = con.execute("SELECT payload_json FROM forecast_records WHERE forecast_id=?", [fid]).fetchone()
                     if row and row[0] != encoded:
                         raise ValueError(f"forecast identity already exists with different immutable content: {fid}")
-                    con.execute("""INSERT OR IGNORE INTO forecast_records
-                        (forecast_id,run_id,ticker,market,model_revision,target_date,horizon,issued_at,last_complete_bar,payload_json)
-                        VALUES (?,?,?,?,?,?,?,?,?,?)""", params)
+                    if created_utc is not None:
+                        con.execute("""INSERT OR IGNORE INTO forecast_records
+                            (forecast_id,run_id,ticker,market,model_revision,target_date,horizon,issued_at,last_complete_bar,payload_json,created_at)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", [*params, created_utc])
+                    else:
+                        con.execute("""INSERT OR IGNORE INTO forecast_records
+                            (forecast_id,run_id,ticker,market,model_revision,target_date,horizon,issued_at,last_complete_bar,payload_json)
+                            VALUES (?,?,?,?,?,?,?,?,?,?)""", params)
                 con.execute("COMMIT")
             except Exception:
                 con.execute("ROLLBACK")
@@ -425,30 +452,109 @@ class ForecastStore:
             safe_error = "remote_write_failed" if error else None
             con.execute("UPDATE supabase_outbox SET status=?, attempts=attempts+1, last_error=? WHERE event_id=?", [status, safe_error, event_id])
 
-    def query_records(self, as_of: str | None = None) -> list[dict[str, Any]]:
-        """Return forecast/settlement rows visible at an optional ISO as-of cutoff."""
+    def query_records(self, as_of: str | dt.datetime | None = None, *, strict_tz: bool = False) -> list[dict[str, Any]]:
+        """Return forecast/settlement rows visible at an optional ISO as-of cutoff.
+
+        When `as_of` is given, enforces `issued_at <= as_of AND created_at <= as_of`
+        on EVERY row (including rows without actuals) to prevent retroactive backfill leaks.
+        When `strict_tz=True`, rejects naive timestamps and missing `issued_at`/`created_at`
+        fail-closed instead of silently appending.
+        """
+        cutoff = _as_utc(as_of, reject_naive=strict_tz) if as_of is not None else None
         try:
             with self._lock(), self._connect() as con:
-                rows = con.execute("""SELECT f.payload_json,a.payload_json,a.status,a.verified_at,a.invalidated_at
+                rows = con.execute("""SELECT f.forecast_id,f.payload_json,f.issued_at,f.created_at,
+                    a.actual_version_id,a.payload_json,a.status,a.verified_at,a.invalidated_at
                     FROM forecast_records f LEFT JOIN forecast_actuals a ON a.forecast_id=f.forecast_id
-                    ORDER BY f.forecast_id,a.verified_at""").fetchall()
+                    ORDER BY f.created_at,f.forecast_id,a.verified_at,a.actual_version_id""").fetchall()
         except DuckDBBusyError:
             raise
-        except (duckdb.CatalogException, duckdb.IOException):
+        except duckdb.CatalogException:
             # A newly deployed service may precede the first forecast run. This
             # is an empty evidence set, not an application crash or fake score.
             return []
+
+        grouped: dict[str, list[tuple[Any, ...]]] = {}
+        for row in rows:
+            grouped.setdefault(str(row[0]), []).append(row)
+
+        min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
         out = []
-        cutoff = _as_utc(as_of) if as_of else None
-        for forecast_json, actual_json, status, verified_at, invalidated_at in rows:
+        for _, group_rows in grouped.items():
+            _, forecast_json, row_issued_at, row_created_at, *_ = group_rows[0]
             f = json.loads(forecast_json)
-            if not actual_json:
+            if cutoff is not None or strict_tz:
+                raw_issued = f.get("issued_at") if f.get("issued_at") is not None else row_issued_at
+                if raw_issued is None:
+                    continue
+                try:
+                    issued_utc = _as_utc(raw_issued, reject_naive=strict_tz)
+                except (TypeError, ValueError):
+                    continue
+                if cutoff is not None and issued_utc > cutoff:
+                    continue
+
+                created_candidates = [c for c in (row_created_at, f.get("created_at")) if c is not None]
+                if strict_tz and not created_candidates:
+                    continue
+                created_invalid = False
+                for cand in created_candidates:
+                    try:
+                        created_utc = _as_utc(cand, reject_naive=strict_tz)
+                    except (TypeError, ValueError):
+                        created_invalid = True
+                        break
+                    if cutoff is not None and created_utc > cutoff:
+                        created_invalid = True
+                        break
+                if created_invalid:
+                    continue
+
+            best_rank: tuple[int, int, dt.datetime, str] | None = None
+            best_entry: dict[str, Any] | None = None
+            for _, _, _, _, actual_version_id, actual_json, status, verified_at, invalidated_at in group_rows:
+                if not actual_json:
+                    continue
+                a = json.loads(actual_json)
+                verified_utc = min_dt
+                is_non_invalidated = 1 if invalidated_at is None else 0
+                if cutoff is not None:
+                    if verified_at is None:
+                        continue
+                    try:
+                        verified_utc = _as_utc(verified_at, reject_naive=strict_tz)
+                        if verified_utc > cutoff:
+                            continue
+                        if invalidated_at is not None:
+                            inv_utc = _as_utc(invalidated_at, reject_naive=strict_tz)
+                            if inv_utc <= cutoff:
+                                continue
+                            is_non_invalidated = 1
+                        if a.get("actual_available_at") is not None and _as_utc(a["actual_available_at"], reject_naive=strict_tz) > cutoff:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                elif verified_at is not None:
+                    try:
+                        verified_utc = _as_utc(verified_at, reject_naive=strict_tz)
+                    except (TypeError, ValueError):
+                        if strict_tz:
+                            continue
+
+                is_settled = 1 if status == "settled" else 0
+                rank = (is_non_invalidated, is_settled, verified_utc, str(actual_version_id or ""))
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best_entry = {
+                        "forecast": f,
+                        "actual": a,
+                        "status": status,
+                        "verified_at": verified_at,
+                        "invalidated_at": invalidated_at,
+                    }
+
+            if best_entry is not None:
+                out.append(best_entry)
+            else:
                 out.append({"forecast": f, "actual": None, "status": "unverified"})
-                continue
-            a = json.loads(actual_json)
-            if cutoff and (_as_utc(verified_at) > cutoff or (invalidated_at is not None and _as_utc(invalidated_at) <= cutoff)):
-                continue
-            if cutoff and a.get("actual_available_at") and _as_utc(a["actual_available_at"]) > cutoff:
-                continue
-            out.append({"forecast": f, "actual": a, "status": status, "verified_at": verified_at, "invalidated_at": invalidated_at})
         return out

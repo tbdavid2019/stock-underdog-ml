@@ -17,44 +17,50 @@
         </button>
 
         <!-- 2. CENTER COLUMN: Core Navigation Tabs (Centered Balance with Material Icons) -->
-        <div class="flex-1 hidden md:flex justify-center px-1">
-            <nav class="flex items-center space-x-1 p-1 rounded-full border transition-colors shadow-sm"
+        <div class="flex-1 hidden md:flex justify-center px-1 min-w-0">
+            <nav class="flex items-center space-x-1 p-1 rounded-full border transition-colors shadow-sm overflow-x-auto no-scrollbar max-w-full"
                  :class="isDark ? 'bg-[#16181D] border-[#262626]' : 'bg-[#17324D] border-[#17324D] shadow-md'">
                 <button @click="setTab('dashboard')" :aria-current="activeTab === 'dashboard' ? 'page' : undefined"
                         :class="activeTab === 'dashboard' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8] hover:bg-white/10 hover:text-white')"
-                        class="px-3.5 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
+                        class="px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
                     <span class="material-symbols-outlined text-[18px]">monitoring</span>
                     <span>{{ t('nav.dashboard', '操盤看板') }}</span>
                 </button>
                 <button @click="setTab('institutional')" :aria-current="activeTab === 'institutional' ? 'page' : undefined"
                         :class="activeTab === 'institutional' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8] hover:bg-white/10 hover:text-white')"
-                        class="px-3.5 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
+                        class="px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
                     <span class="material-symbols-outlined text-[18px]">account_balance</span>
                     <span>{{ t('nav.institutional', '法人籌碼') }}</span>
                 </button>
                 <button @click="setTab('history')" :aria-current="activeTab === 'history' ? 'page' : undefined"
                         :class="activeTab === 'history' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8] hover:bg-white/10 hover:text-white')"
-                        class="px-3.5 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
+                        class="px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
                     <span class="material-symbols-outlined text-[18px]">history</span>
                     <span>{{ t('nav.history', '個股歷史') }}</span>
                 </button>
                 <button @click="setTab('industry_chain')" :aria-current="activeTab === 'industry_chain' ? 'page' : undefined"
                         :class="activeTab === 'industry_chain' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8] hover:bg-white/10 hover:text-white')"
-                        class="px-3.5 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
+                        class="px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
                     <span class="material-symbols-outlined text-[18px]">hub</span>
                     <span>{{ t('nav.industry_chain', '產業圖譜') }}</span>
                 </button>
                 <button @click="setTab('discovery')" :aria-current="activeTab === 'discovery' ? 'page' : undefined"
                         :class="activeTab === 'discovery' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8] hover:bg-white/10 hover:text-white')"
-                        class="px-3.5 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
+                        class="px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
                     <span class="material-symbols-outlined text-[18px]">radar</span>
                     <span>{{ t('nav.discovery', '前沿發現') }}</span>
                 </button>
                 <button @click="setTab('podcast')" :aria-current="activeTab === 'podcast' ? 'page' : undefined"
                         :class="activeTab === 'podcast' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8] hover:bg-white/10 hover:text-white')"
-                        class="px-3.5 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
+                        class="px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
                     <span class="material-symbols-outlined text-[18px]">podcasts</span>
                     <span>{{ t('nav.podcast', 'Podcast 雷達') }}</span>
+                </button>
+                <button @click="setTab('backtest_paper')" :aria-current="activeTab === 'backtest_paper' ? 'page' : undefined"
+                        :class="activeTab === 'backtest_paper' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8] hover:bg-white/10 hover:text-white')"
+                        class="px-3 py-1.5 rounded-full text-sm font-bold whitespace-nowrap transition-colors flex items-center space-x-1.5">
+                    <span class="material-symbols-outlined text-[18px]">fact_check</span>
+                    <span>{{ t('nav.backtest_paper', '回測模擬') }}</span>
                 </button>
             </nav>
         </div>
@@ -277,6 +283,13 @@
                 class="min-h-[48px] py-1.5 px-2 rounded-xl text-xs font-bold transition-colors flex flex-col items-center justify-center gap-0.5 text-center select-none flex-1 min-w-[64px] shrink-0">
             <span class="material-symbols-outlined text-[20px] leading-none">podcasts</span>
             <span class="truncate">Podcast</span>
+        </button>
+        <button @click="setTab('backtest_paper')"
+                :aria-current="activeTab === 'backtest_paper' ? 'page' : undefined"
+                :class="activeTab === 'backtest_paper' ? 'bg-[#FFB010] text-[#2B251A] font-black shadow-sm' : (isDark ? 'text-[#9CA3AF] hover:text-white' : 'text-[#FFF9E8]/90 hover:text-white')"
+                class="min-h-[48px] py-1.5 px-2 rounded-xl text-xs font-bold transition-colors flex flex-col items-center justify-center gap-0.5 text-center select-none flex-1 min-w-[64px] shrink-0">
+            <span class="material-symbols-outlined text-[20px] leading-none">fact_check</span>
+            <span class="truncate">{{ t('nav.backtest_paper', '回測模擬') }}</span>
         </button>
     </div>
 </nav>

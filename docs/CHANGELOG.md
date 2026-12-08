@@ -6,6 +6,43 @@
 
 ---
 
+## 2026-12-08 (v2.7.0 — 日頻投組防作弊回測證明、免費 PIT 總經／SEC／MOPS 訊號、多策略模擬盤與唯讀視覺化分頁)
+
+### 新增功能與行為變更
+- **台／美雙市場雙軌 PIT 歷史回補與免費外部訊號 (`scripts/backfill_backtest_bars.py`, `data/duckdb_manager.py`, `data/covariates.py`, `data/covariate_store.py`, `data/sec_edgar_pit.py`, `data/mops_pit.py`)**：
+  - 新增 append-only 版本化日線表 `backtest_daily_bars`（主鍵 `(market, ticker, date, vintage_id)`），嚴格拆分未還原可成交價（`raw_*` 與統一以股計之 `volume_shares`）與還原因子（`adj_close`／`adj_factor`），杜絕成交價失真與股息雙計，並支援 `replay_vintage_id` 與 `live_pit` 雙模式查詢。
+  - 擴充 `CovariateStore` 接入 `EFFR`（FRED `DFF`）、`BROAD_USD`（FRED `DTWEXBGS`）、`HYG_IEF_PRICE_RATIO` 價格比代理與 `GLD`/`USO`/`CPER` 商品代理，強制百分比利率換算為日小數（`percent / 100 / 252`），並修補 `live_pit` 模式下之 `ingested_at` 檢查。
+  - 新增 append-only `sec_edgar_pit_facts`/`sec_edgar_pit_events` 與 `mops_pit_revenue`/`mops_pit_events` 儲存與查詢：美股採 SEC EDGAR 官方 XBRL（按最新申報可見版本處理 10-K/A 修訂）與 8-K/8-K/A（`1.03`、`3.01`、`4.02` 黑天鵝強制出場）；台股月營收嚴格於公告後次一台灣交易日 `08:30 Asia/Taipei` 可用，重訊黑天鵝僅依台灣證交所第 4 條明文款次白名單（`TWSE_ART4_C01/C02/C03/C32/C35`）觸發。
+- **參數化訊號引擎、防作弊護欄與投組回測證明 (`backtest/signal_engine.py`, `backtest/exit_rules.py`, `backtest/metrics.py`, `backtest/rebalance_core.py`, `backtest/portfolio_backtest.py`, `scripts/run_portfolio_backtest.py`)**：
+  - 新增可設定與雜湊鎖定（`config_sha256`）之 `StrategySpec`，支援可調參數動態量化因子與不可變 `forecast_records` 基礎模型（排除無時間戳之舊 `predictions` 與 `load_local_close_series`）於相同風控、交易成本與出場條件下同台比較。
+  - 強制輸出四項正交防作弊旗標（`no_pretraining_contamination`、`no_oos_parameter_selection`、`no_survivorship_bias`、`no_lookahead_verified`）、跨預訓練截止日區段分離（`backtest_run_segments`），並於缺乏歷史已下市資料時誠實標記為 `exploratory_survivorship_biased_replay`。
+  - 新增 4 重系統化出場（持有期到期、排名跌出但缺訊號不誤觸、進場後最高還原收盤 Wilder ATR 移動停損、單一權威組合級 MDD Kill-Switch）與 ADMM 全路徑原生強制零權重（`backtest/turnover_optimizer.py`）、開盤跳空現金縮量與拆股零股殘倉清倉豁免；`backtest/simulation.py` 支援顯式宣告之保守 `adv_proxy` 容量模式與 Purged + Embargoed Walk-Forward 視窗切分（`test >= 30` 投組門檻）。
+  - `backtest/metrics.py` 與 `backtest/statistical_validation.py` 輸出對齊無風險利率之 **Newey-West HAC** CAPM 年化 Alpha（含 `t_stat`/`p_value`/Beta/IR）、超額報酬 Sharpe 95% Bootstrap CI、單尾 Rademacher 檢定、Sortino、非負 MDD、Calmar、交易日水下天數（含右設限標記）、多重檢定 Bonferroni/BH-FDR 校正與多資金容量壓力掃描（Capacity Sweep）。
+- **崩潰恢復冪等模擬調倉、唯讀 API 與前端視覺化分頁 (`backtest/paper_rebalancer.py`, `scripts/run_paper_rebalance.py`, `api/routes/paper.py`, `api/templates/partials/tab_backtest_paper.html`, `api/static/js/backtest-paper.js`)**：
+  - 支援將回測參數凍結綁定至獨立模擬帳戶（`account_id`），每次讀取／調倉前驗算 `config_sha256` 防竄改，透過先落盤意圖快照（`paper_rebalance_intents`）與持久化風控狀態達成崩潰恢復冪等調倉。
+  - 新增嚴格唯讀 REST 查詢端點（`/api/v1/paper/accounts/{account_id}/summary|trades|equity-curve` 與分頁 `/api/v1/backtest/runs`、`runs/{run_id}`），強制 `read_only=True` 與 `429 → 422 → 401 → 404 → 503` 狀態碼順序。
+  - 主站新增唯讀「回測證明 & 模擬盤」分頁，呈現四大證明 KPI 卡、4 顆正交防作弊燈號、Chart.js 淨值 vs 大盤基準曲線、容量掃描表、多策略同台 PK 表與模擬帳戶持倉／交易分頁表。
+
+### 重要限制揭露
+- 本階段不連接任何真實券商實盤下單 API，模擬盤與回測皆於本機處理且強制標示 `simulated: true`。
+- 免費歷史日線來源不含完整歷史下市標的與下市報酬；未接入無倖存者偏差資料源前，回測報告預設標示為 `exploratory_survivorship_biased_replay`（`no_survivorship_bias: false`）。
+- 未接入商用開盤集合競價量前，預設 `strict_open_volume` 模式將依原合約拒絕缺開盤量標的；啟用 `adv_proxy` 模式僅以決策前 20 日均量中位數保守折算估計（`capacity_basis: "adv_proxy"`）。
+
+### 安全與防作弊體檢修正 (P0 / P1 Code Review Hardening)
+- **資料與 PIT 寫入／查詢強化 (`data/duckdb_manager.py`, `data/covariate_store.py`, `data/covariates.py`, `data/sec_edgar_pit.py`, `data/mops_pit.py`, `data/forecast_store.py`, `scripts/backfill_backtest_bars.py`)**：
+  - `query_backtest_daily_bars` 在 `replay_vintage_id` 模式強制要求明確 `vintage_id`，在 `live_pit` 模式透過 `resolve_visible_vintage` 鎖定單一市場可見版本並拒絕 naive 時間戳與矛盾 OHLC/`adj_factor`。
+  - `CovariateStore.get_observations` 改為純 `read_only=True` 查詢，強制 `published_at` / `available_at` 具時區資訊；`CovariateBuilder.build_market_features` 於 `live_pit` 或 `allow_live_fetch=False` 時嚴禁觸發線上抓取或寫庫。
+  - SEC EDGAR / MOPS 與 `forecast_store` 查詢不再觸發建表寫入；`sec_edgar_pit_facts` 主鍵納入 `unit`、同主鍵異值改為 fail-closed 拋錯、`is_black_swan` 改由伺服器端白名單重算，`query_records` 去重為每筆 `forecast_id` 單一最新實績。
+- **回測數學、訊號引擎與模擬撮合強化 (`backtest/simulation.py`, `backtest/turnover_optimizer.py`, `backtest/metrics.py`, `backtest/signal_engine.py`, `backtest/exit_rules.py`, `backtest/rebalance_core.py`, `backtest/portfolio_backtest.py`, `scripts/run_portfolio_backtest.py`)**：
+  - `portfolio_backtest.py` `_enrich_pre_decision_bars` 改為 fail-closed 丟棄缺乏 `available_at` 或含 naive 時間戳之日線並累計 `pit_rejected_count`；`no_lookahead_verified` 改依實際 PIT／無風險利率驗證計數動態計算（不再寫死 `True`）。
+  - 公司行動嚴格按「先拆股、後除息」順序處理，停牌日未執行之公司行動佇列遞延至復牌日，下市現金結算遞延至開盤撮合之後入帳，基準與超額報酬採共同有效交易日交集對齊（`>= 30` 門檻）且揭露過期市價與無風險利率 fallback 計數；Walk-Forward IS 改於完整時間網格遮罩 embargo 日並納入多重檢定候選家族校正。
+  - `execute_open` 與 `_estimate_adv_shares` 一律使用累積拆股因子 `cumulative_split_factor`；ADMM `z1` 更新強制遮罩維持零權重並對非有限訊號降級持平回傳（`degenerate_input_non_finite_hold_previous`）；Kill-Switch 狀態統一標記為 `kill_switch_no_new_buys`；`scripts/run_portfolio_backtest.py` 預設 `--capacity-mode` 對齊為 `strict_open_volume`。
+- **模擬盤崩潰恢復、API 安全與前端修復 (`backtest/paper_rebalancer.py`, `scripts/run_paper_rebalance.py`, `core/netlimiter.py`, `api/routes/paper.py`, `api/templates/partials/tab_backtest_paper.html`, `api/static/js/backtest-paper.js`)**：
+  - `run_paper_rebalance` 改為先完成並落盤凍結 `paper_rebalance_intents`（含 `planned_executions_sha256`、`vintage_id`、`config_sha256`、`cost_schedule_version`）才執行公司行動（先拆股、後除息）與 `PaperLedger` 扣款／下單；缺少開盤執價時 fail-closed 中止且重放嚴格驗算雜湊一致性；已提交訂單改以 `LEFT JOIN paper_fills` 避免拒單重送；手動重置 Kill-Switch 於 CLI 強制要求 `--reset-by` 與 `--reset-reason`。
+  - `/api/v1/paper/*` 與 `/api/v1/backtest/*` 改採獨立 fail-closed `verify_paper_read_access`（不放行 `ALLOW_ANONYMOUS_LOCAL_WRITES`）、獨立 `paper_limiter`（`429`）、`Cache-Control: no-store`、`offset <= 100000` 上限與 `equity-curve` 分頁；前端修正 Arena 值 `arena_compare`、基準線正規化至 100、請求競爭順序鎖與 `risk_state: null`／`N/A` 安全渲染。
+
+---
+
 ## 2026-11-24 (v2.6.5 — ToBid 標案 MCP OAuth / Bearer Token 認證與 PKCE 登入支援)
 
 ### 修正與功能補強

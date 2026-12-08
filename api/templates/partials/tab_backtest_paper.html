@@ -1,0 +1,1110 @@
+<!-- ================= TAB: READ-ONLY BACKTEST PROOF & PAPER PORTFOLIO ================= -->
+<div v-if="activeTab === 'backtest_paper'" id="tab-backtest-paper" class="space-y-6 pb-20 md:pb-6">
+
+    <!-- 1. Hero Header & Read-Only Boundary Banner -->
+    <section class="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4" aria-labelledby="btp-hero-title">
+        <div class="max-w-3xl">
+            <div class="flex flex-wrap items-center gap-2 mb-1.5">
+                <span class="px-2.5 py-0.5 rounded-full text-xs font-black uppercase tracking-wider border"
+                      :class="isDark ? 'bg-amber-500/15 text-amber-400 border-amber-500/30' : 'bg-[#FFB010] text-[#2B251A] border-[#2B251A]'">
+                    READ-ONLY AUDIT
+                </span>
+                <span class="px-2.5 py-0.5 rounded-full text-xs font-black uppercase tracking-wider border"
+                      :class="isDark ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' : 'bg-emerald-50 text-[#065F46] border-emerald-600/40'">
+                    SIMULATED · NO LIVE ORDERS
+                </span>
+                <span class="text-xs font-medium" :class="isDark ? 'text-[#9CA3AF]' : 'text-[#5C5038]'">
+                    {{ t('btp.eyebrow_note', '嚴格 Point-in-Time 防作弊稽核 × Newey-West HAC × 模擬盤唯讀觀測') }}
+                </span>
+            </div>
+            <h1 id="btp-hero-title" class="text-2xl sm:text-3xl font-black tracking-tight" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                {{ t('btp.title', '回測證明 & 模擬盤') }}
+            </h1>
+            <p class="mt-1 text-xs sm:text-sm leading-relaxed" :class="isDark ? 'text-[#9CA3AF]' : 'text-[#5C5038]'">
+                {{ t('btp.subtitle', '本分頁嚴格遵守唯讀邊界（僅發起 GET 查詢，無任何開戶、重設資金、觸發調倉或真實下單控制項），以四大統計支柱與四項正交防作弊指標檢驗歷史回測與模擬帳戶。') }}
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button type="button"
+                    @click="refreshBacktestAndPaper()"
+                    :disabled="btRunsLoading || paperLoading"
+                    class="min-h-[40px] px-4 py-2 rounded-xl text-sm font-bold border transition-colors flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                    :class="isDark ? 'bg-[#16181D] border-[#262626] text-amber-400 hover:border-amber-500 hover:bg-[#262626]' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A] hover:bg-[#FFF0CC] shadow-sm'">
+                <span class="material-symbols-outlined text-[18px]" :class="(btRunsLoading || paperLoading) ? 'animate-spin' : ''" aria-hidden="true">sync</span>
+                <span>{{ t('common.refresh', '重新整理') }}</span>
+            </button>
+        </div>
+    </section>
+
+    <!-- 2. Optional Session-Only API Key Input Bar -->
+    <section class="p-4 rounded-2xl border transition-colors"
+             :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'"
+             aria-label="API 授權設定">
+        <div class="flex flex-col md:flex-row md:items-end gap-3">
+            <div class="flex-1">
+                <div class="flex items-center justify-between gap-2 mb-1">
+                    <label for="btp-api-key-input" class="text-xs font-bold flex items-center space-x-1.5"
+                           :class="isDark ? 'text-slate-200' : 'text-[#2B251A]'">
+                        <span class="material-symbols-outlined text-[16px] text-amber-500" aria-hidden="true">vpn_key</span>
+                        <span>{{ t('btp.api_key_label', '私有端點授權金鑰 (X-API-Key，選填・僅暫存於瀏覽器 sessionStorage)') }}</span>
+                    </label>
+                    <span class="text-xs font-mono"
+                          :class="btpApiKey ? (isDark ? 'text-emerald-400' : 'text-[#065F46]') : (isDark ? 'text-slate-400' : 'text-[#5C5038]')">
+                        {{ btpApiKey ? t('btp.api_key_active', '已設定金鑰 (sessionStorage)') : t('btp.api_key_guest', '訪客模式 (僅公開模擬帳戶)') }}
+                    </span>
+                </div>
+                <div class="relative flex items-center">
+                    <input id="btp-api-key-input"
+                           :type="btpShowApiKey ? 'text' : 'password'"
+                           v-model="btpApiKeyInput"
+                           @keyup.enter="applyBacktestPaperApiKey()"
+                           autocomplete="off"
+                           :placeholder="t('btp.api_key_placeholder', '輸入授權 API Key 以檢視私有回測與模擬帳戶（關閉分頁即自動清除）')"
+                           class="w-full px-3.5 py-2 pr-10 rounded-xl border text-sm font-mono outline-none transition-colors"
+                           :class="isDark ? 'bg-[#16181D] border-[#374151] text-white focus:border-amber-500' : 'bg-[#FFFEFA] border-[#6B5B38] text-[#2B251A] focus:border-[#9A3412]'" />
+                    <button type="button"
+                            @click="btpShowApiKey = !btpShowApiKey"
+                            class="absolute right-2.5 p-1 rounded text-xs cursor-pointer"
+                            :class="isDark ? 'text-slate-400 hover:text-white' : 'text-[#5C5038] hover:text-[#2B251A]'"
+                            :aria-label="btpShowApiKey ? '隱藏金鑰' : '顯示金鑰'">
+                        <span class="material-symbols-outlined text-[18px]" aria-hidden="true">{{ btpShowApiKey ? 'visibility_off' : 'visibility' }}</span>
+                    </button>
+                </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+                <button type="button"
+                        @click="applyBacktestPaperApiKey()"
+                        class="min-h-[40px] px-4 py-2 rounded-xl text-sm font-black bg-[#FFB010] hover:bg-[#F2A600] text-[#2B251A] border border-[#2B251A] transition-colors cursor-pointer flex items-center space-x-1.5">
+                    <span class="material-symbols-outlined text-[18px]" aria-hidden="true">check_circle</span>
+                    <span>{{ t('btp.api_key_apply', '套用並查詢') }}</span>
+                </button>
+                <button type="button"
+                        @click="clearBacktestPaperApiKey()"
+                        :disabled="!btpApiKey && !btpApiKeyInput"
+                        class="min-h-[40px] px-3.5 py-2 rounded-xl text-sm font-bold border transition-colors cursor-pointer disabled:opacity-40"
+                        :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-300 hover:bg-[#262626]' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A] hover:bg-[#FFF0CC]'">
+                    {{ t('btp.api_key_clear', '清除') }}
+                </button>
+            </div>
+        </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION A: BACKTEST PROOF (四大統計支柱 + 防作弊燈號 + 淨值曲線)          -->
+    <!-- ===================================================================== -->
+    <section class="space-y-4" aria-labelledby="btp-backtest-heading">
+        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+            <div class="flex items-center space-x-2">
+                <span class="material-symbols-outlined text-[22px] text-amber-500" aria-hidden="true">verified</span>
+                <h2 id="btp-backtest-heading" class="text-lg sm:text-xl font-black" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                    {{ t('btp.backtest_section_title', '一、歷史回測統計證明與防作弊稽核') }}
+                </h2>
+            </div>
+
+            <!-- Market & Run-Type Filters (GET only) -->
+            <div class="flex flex-wrap items-center gap-2">
+                <div>
+                    <label for="btp-market-filter" class="sr-only">篩選市場</label>
+                    <select id="btp-market-filter"
+                            v-model="btMarketFilter"
+                            @change="loadBacktestRunsList(0)"
+                            class="px-3 py-1.5 rounded-xl border text-sm font-bold outline-none cursor-pointer"
+                            :class="isDark ? 'bg-[#16181D] border-[#262626] text-slate-200' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A]'">
+                        <option value="ALL">{{ t('btp.filter_all_markets', '全部市場 (TW / US)') }}</option>
+                        <option value="TW">TW (TWD)</option>
+                        <option value="US">US (USD)</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="btp-runtype-filter" class="sr-only">篩選回測類型</label>
+                    <select id="btp-runtype-filter"
+                            v-model="btRunTypeFilter"
+                            @change="loadBacktestRunsList(0)"
+                            class="px-3 py-1.5 rounded-xl border text-sm font-bold outline-none cursor-pointer"
+                            :class="isDark ? 'bg-[#16181D] border-[#262626] text-slate-200' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A]'">
+                        <option value="ALL">{{ t('btp.filter_all_types', '全部類型') }}</option>
+                        <option value="single">single</option>
+                        <option value="walk_forward">walk_forward</option>
+                        <option value="capacity_sweep">capacity_sweep</option>
+                        <option value="arena_compare">arena_compare</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        <!-- Backtest Error / 401 / 404 / 503 Graceful Status Card -->
+        <div v-if="btRunsError"
+             class="p-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+             :class="btRunsErrorStatus === 401 ? (isDark ? 'bg-amber-500/10 border-amber-500/40 text-amber-300' : 'bg-[#FFF9E8] border-[#9A3412] text-[#2B251A]') : (btRunsErrorStatus === 503 ? (isDark ? 'bg-rose-500/10 border-rose-500/40 text-rose-300' : 'bg-rose-50 border-rose-400 text-[#991B1B]') : (isDark ? 'bg-[#0D0E11] border-[#262626] text-slate-300' : 'bg-[#FFF9E8] border-[#DDC58B] text-[#2B251A]'))"
+             role="status">
+            <div class="flex items-start space-x-3">
+                <span class="material-symbols-outlined text-[22px] shrink-0 mt-0.5" aria-hidden="true">
+                    {{ btRunsErrorStatus === 401 ? 'lock' : (btRunsErrorStatus === 503 ? 'hourglass_top' : 'info') }}
+                </span>
+                <div>
+                    <div class="text-sm font-black">{{ btRunsError }}</div>
+                    <div class="text-xs mt-0.5 opacity-85">
+                        <span v-if="btRunsErrorStatus === 401">{{ t('btp.hint_401', '回測端點採 Fail-Closed 保護，請於上方輸入授權 API Key 後點擊「套用並查詢」。') }}</span>
+                        <span v-else-if="btRunsErrorStatus === 503">{{ t('btp.hint_503', '後端目前正在執行離線寫入，唯讀查詢將於鎖定釋放後恢復。') }}</span>
+                        <span v-else>{{ t('btp.hint_404_bt', '請確認是否已透過 CLI 執行歷史回測並持久化至 DuckDB，或嘗試切換篩選條件。') }}</span>
+                    </div>
+                </div>
+            </div>
+            <button type="button"
+                    @click="loadBacktestRunsList(btRunsOffset)"
+                    class="self-start sm:self-auto px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer shrink-0"
+                    :class="isDark ? 'bg-[#16181D] border-[#374151] text-white hover:bg-[#262626]' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A] hover:bg-[#FFF0CC]'">
+                {{ t('btp.retry', '重試查詢') }}
+            </button>
+        </div>
+
+        <!-- Backtest Empty State (200 OK with empty array) -->
+        <div v-else-if="!btRunsLoading && btRuns.length === 0"
+             class="p-6 rounded-2xl border text-center space-y-2"
+             :class="isDark ? 'bg-[#0D0E11] border-[#262626] text-slate-300' : 'bg-[#FFF9E8] border-[#DDC58B] text-[#2B251A]'">
+            <span class="material-symbols-outlined text-[28px] text-amber-500" aria-hidden="true">science_off</span>
+            <div class="text-sm font-black">{{ t('btp.empty_runs', '尚無回測紀錄或模擬帳戶') }}</div>
+            <p class="text-xs opacity-80">{{ t('btp.empty_runs_sub', '目前查詢條件下無可顯示的回測紀錄。') }}</p>
+        </div>
+
+        <!-- Run Selector Card + Runs List -->
+        <div v-if="btRuns.length > 0"
+             class="p-4 sm:p-5 rounded-2xl border space-y-4"
+             :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+
+            <div class="flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+                <div class="flex-1">
+                    <label for="btp-run-select" class="block text-xs font-bold mb-1" :class="isDark ? 'text-slate-300' : 'text-[#5C5038]'">
+                        {{ t('btp.select_run', '選擇檢視回測紀錄 (Run ID / 策略 / 類型 / 報告分級)') }}
+                    </label>
+                    <select id="btp-run-select"
+                            v-model="btSelectedRunId"
+                            @change="selectBacktestRun(btSelectedRunId)"
+                            class="w-full px-3.5 py-2 rounded-xl border text-sm font-mono font-bold outline-none cursor-pointer"
+                            :class="isDark ? 'bg-[#16181D] border-[#374151] text-white' : 'bg-[#FFFEFA] border-[#6B5B38] text-[#2B251A]'">
+                        <option v-for="run in btRuns" :key="run.run_id" :value="run.run_id">
+                            [{{ run.market }}] {{ run.strategy_name }} ({{ run.run_type }}) · {{ run.start_date || '—' }} ~ {{ run.end_date || '—' }} · {{ run.report_tier }} [{{ run.run_id }}]
+                        </option>
+                    </select>
+                </div>
+
+                <!-- Pagination for Runs List -->
+                <div class="flex items-center space-x-2 shrink-0 text-xs font-mono">
+                    <span :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                        {{ btRunsOffset + 1 }}–{{ Math.min(btRunsOffset + btRuns.length, btRunsTotal) }} / {{ btRunsTotal }}
+                    </span>
+                    <button type="button"
+                            @click="loadBacktestRunsList(Math.max(0, btRunsOffset - btRunsLimit))"
+                            :disabled="btRunsOffset <= 0 || btRunsLoading"
+                            class="px-3 py-1.5 rounded-lg border font-bold cursor-pointer disabled:opacity-40"
+                            :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-200' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A]'">
+                        {{ t('btp.prev', '上一頁') }}
+                    </button>
+                    <button type="button"
+                            @click="loadBacktestRunsList(btRunsOffset + btRunsLimit)"
+                            :disabled="(btRunsOffset + btRuns.length) >= btRunsTotal || btRunsLoading"
+                            class="px-3 py-1.5 rounded-lg border font-bold cursor-pointer disabled:opacity-40"
+                            :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-200' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A]'">
+                        {{ t('btp.next', '下一頁') }}
+                    </button>
+                </div>
+            </div>
+
+            <!-- Compact Runs Selector Table (Desktop) -->
+            <div role="region" tabindex="0" aria-label="回測紀錄清單" class="hidden md:block overflow-x-auto rounded-xl border"
+                 :class="isDark ? 'border-[#262626]' : 'border-[#DDC58B]'">
+                <table class="w-full text-left text-sm border-collapse whitespace-nowrap">
+                    <thead class="text-xs font-bold uppercase"
+                           :class="isDark ? 'bg-[#16181D] text-slate-300' : 'bg-[#FFF0CC] text-[#2B251A]'">
+                        <tr>
+                            <th class="px-3 py-2">Run ID</th>
+                            <th class="px-3 py-2">{{ t('btp.col_strategy', '策略') }}</th>
+                            <th class="px-3 py-2">{{ t('btp.col_type', '類型') }}</th>
+                            <th class="px-3 py-2">{{ t('btp.col_market', '市場') }}</th>
+                            <th class="px-3 py-2">{{ t('btp.col_range', '區間') }}</th>
+                            <th class="px-3 py-2">{{ t('btp.col_tier', '誠實分級 (Report Tier)') }}</th>
+                            <th class="px-3 py-2 text-right">Alpha</th>
+                            <th class="px-3 py-2 text-right">Sharpe</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y" :class="isDark ? 'divide-[#262626]' : 'divide-[#E6D2A3]'">
+                        <tr v-for="run in btRuns" :key="run.run_id"
+                            @click="selectBacktestRun(run.run_id)"
+                            class="cursor-pointer transition-colors"
+                            :class="btSelectedRunId === run.run_id
+                                ? (isDark ? 'bg-amber-500/15 text-white' : 'bg-[#FFB010]/25 text-[#2B251A]')
+                                : (isDark ? 'hover:bg-[#16181D] text-slate-300' : 'bg-[#FFFDF7] hover:bg-[#FFF0CC]/60 text-[#2B251A]')">
+                            <td class="px-3 py-2 font-mono text-xs font-bold">{{ run.run_id }}</td>
+                            <td class="px-3 py-2 font-bold">{{ run.strategy_name }}</td>
+                            <td class="px-3 py-2 font-mono text-xs">{{ run.run_type }}</td>
+                            <td class="px-3 py-2 font-mono text-xs">{{ run.market }}</td>
+                            <td class="px-3 py-2 font-mono text-xs">{{ run.start_date || '—' }} ~ {{ run.end_date || '—' }}</td>
+                            <td class="px-3 py-2">
+                                <span class="px-2 py-0.5 rounded-md text-xs font-bold border"
+                                      :class="run.report_tier === 'exploratory_survivorship_biased_replay'
+                                          ? (isDark ? 'bg-amber-500/15 text-amber-300 border-amber-500/40' : 'bg-[#FFB010] text-[#2B251A] border-[#9A3412]')
+                                          : (isDark ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' : 'bg-emerald-50 text-[#065F46] border-emerald-600/40')">
+                                    {{ run.report_tier }}
+                                </span>
+                            </td>
+                            <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(run.capm_alpha_annualized, true) }}</td>
+                            <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(run.sharpe_annualized) }}</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Selected Run Detail Loading / Error -->
+        <div v-if="btDetailLoading" class="p-6 rounded-2xl border text-center text-sm font-bold flex items-center justify-center space-x-2"
+             :class="isDark ? 'bg-[#0D0E11] border-[#262626] text-slate-300' : 'bg-[#FFF9E8] border-[#DDC58B] text-[#2B251A]'">
+            <span class="material-symbols-outlined text-[20px] animate-spin text-amber-500" aria-hidden="true">sync</span>
+            <span>{{ t('btp.loading_detail', '載入完整四支柱證明與淨值曲線中...') }}</span>
+        </div>
+
+        <div v-else-if="btDetailError" class="p-4 rounded-2xl border text-sm font-bold"
+             :class="isDark ? 'bg-rose-500/10 border-rose-500/40 text-rose-300' : 'bg-rose-50 border-rose-400 text-[#991B1B]'">
+            {{ btDetailError }}
+        </div>
+
+        <!-- Selected Backtest Detail View -->
+        <div v-if="btDetail && !btDetailLoading" class="space-y-5">
+
+            <!-- Honest report_tier Warning Banner -->
+            <div v-if="btDetail.report_tier === 'exploratory_survivorship_biased_replay' || !btDetail.flags.no_survivorship_bias"
+                 class="p-4 rounded-2xl border flex items-start space-x-3"
+                 :class="isDark ? 'bg-amber-500/10 border-amber-500/40 text-amber-200' : 'bg-[#FFB010]/20 border-[#9A3412] text-[#2B251A]'"
+                 role="alert">
+                <span class="material-symbols-outlined text-[22px] shrink-0 mt-0.5"
+                      :class="isDark ? 'text-amber-400' : 'text-[#9A3412]'" aria-hidden="true">warning</span>
+                <div class="space-y-1">
+                    <div class="text-sm font-black flex flex-wrap items-center gap-2">
+                        <span>{{ t('btp.tier_warning_title', '誠實分級警示：探索性含倖存者偏差重播') }}</span>
+                        <span class="px-2 py-0.5 rounded font-mono text-xs font-black bg-[#FFB010] text-[#2B251A] border border-[#2B251A]">
+                            {{ btDetail.report_tier }}
+                        </span>
+                    </div>
+                    <p class="text-xs leading-relaxed">
+                        {{ t('btp.tier_warning_body', '本回測採用現存免費歷史名單且缺乏完整歷史下市成分股報酬（no_survivorship_bias = false），長期績效可能存在倖存者高估偏差，僅供研究驗證參考。') }}
+                    </p>
+                </div>
+            </div>
+
+            <!-- 4 Orthogonal Anti-Cheating Audit Badges -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3" aria-label="四項正交防作弊稽核燈號">
+                <div v-for="badge in btAuditBadges" :key="badge.key"
+                     class="p-3.5 rounded-2xl border flex items-start justify-between gap-2 transition-colors"
+                     :class="badge.passed
+                         ? (isDark ? 'bg-[#0D0E11] border-emerald-500/40' : 'bg-[#FFFDF7] border-emerald-700/40 shadow-sm')
+                         : (isDark ? 'bg-[#0D0E11] border-amber-500/40' : 'bg-[#FFF9E8] border-[#9A3412] shadow-sm')">
+                    <div class="min-w-0">
+                        <div class="text-xs font-mono font-bold truncate" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ badge.key }}
+                        </div>
+                        <div class="text-sm font-black mt-0.5" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                            {{ badge.label }}
+                        </div>
+                        <div class="text-xs mt-1 leading-snug" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ badge.desc }}
+                        </div>
+                    </div>
+                    <span class="px-2 py-0.5 rounded-full text-xs font-black shrink-0 flex items-center space-x-1"
+                          :class="badge.passed
+                              ? (isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-[#065F46]')
+                              : (isDark ? 'bg-amber-500/20 text-amber-300' : 'bg-[#FFB010] text-[#2B251A]')">
+                        <span class="material-symbols-outlined text-[14px]" aria-hidden="true">{{ badge.passed ? 'check_circle' : 'error' }}</span>
+                        <span>{{ badge.passed ? t('btp.flag_pass', '通過') : t('btp.flag_warn', '警示') }}</span>
+                    </span>
+                </div>
+            </div>
+
+            <!-- 4 Proof KPI Cards -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4" aria-label="四大統計證明 KPI">
+                <!-- Pillar 1: CAPM Alpha + HAC -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold uppercase tracking-wider" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.kpi_alpha', '1. CAPM 年化 Alpha (HAC)') }}
+                        </span>
+                        <span class="px-2 py-0.5 rounded text-xs font-mono font-bold"
+                              :class="isDark ? 'bg-amber-500/15 text-amber-300' : 'bg-[#FFF0CC] text-[#9A3412]'">
+                            Newey-West
+                        </span>
+                    </div>
+                    <div class="text-2xl font-black font-mono tabular-nums"
+                         :class="btDetail.metrics.capm_alpha_annualized !== null && btDetail.metrics.capm_alpha_annualized >= 0
+                             ? (isDark ? 'text-[#24D97A]' : 'text-[#065F46]')
+                             : (btDetail.metrics.capm_alpha_annualized !== null ? (isDark ? 'text-rose-400' : 'text-[#991B1B]') : (isDark ? 'text-slate-400' : 'text-[#5C5038]'))">
+                        {{ formatBtPct(btDetail.metrics.capm_alpha_annualized, true) }}
+                    </div>
+                    <div class="grid grid-cols-2 gap-1.5 text-xs pt-1 border-t" :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
+                        <div>
+                            <span class="opacity-75">HAC t-stat:</span>
+                            <span class="font-mono font-bold ml-1">{{ formatBtRatio(btDetail.metrics.alpha_t_stat_hac) }}</span>
+                        </div>
+                        <div>
+                            <span class="opacity-75">HAC p-val:</span>
+                            <span class="font-mono font-bold ml-1">{{ formatBtPVal(btDetail.metrics.alpha_p_value_hac) }}</span>
+                        </div>
+                        <div>
+                            <span class="opacity-75">Beta:</span>
+                            <span class="font-mono font-bold ml-1">{{ formatBtRatio(btDetail.metrics.beta) }}</span>
+                        </div>
+                        <div>
+                            <span class="opacity-75">IR:</span>
+                            <span class="font-mono font-bold ml-1">{{ formatBtRatio(btDetail.metrics.information_ratio) }}</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Pillar 2: Excess Sharpe + Bootstrap CI + Sortino + Rademacher -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold uppercase tracking-wider" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.kpi_sharpe', '2. 超額 Sharpe & 顯著性') }}
+                        </span>
+                        <span class="px-2 py-0.5 rounded text-xs font-bold"
+                              :class="btDetail.metrics.is_statistically_significant
+                                  ? (isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-[#065F46]')
+                                  : (isDark ? 'bg-slate-800 text-slate-300' : 'bg-[#FFF0CC] text-[#5C5038]')">
+                            {{ btDetail.metrics.is_statistically_significant ? t('btp.sig_yes', '顯著') : t('btp.sig_no', '未達顯著') }}
+                        </span>
+                    </div>
+                    <div class="text-2xl font-black font-mono tabular-nums" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        {{ formatBtRatio(btDetail.metrics.sharpe_annualized) }}
+                    </div>
+                    <div class="space-y-1 text-xs pt-1 border-t" :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
+                        <div class="flex justify-between">
+                            <span class="opacity-75">95% Bootstrap CI:</span>
+                            <span class="font-mono font-bold">
+                                [{{ formatBtRatio(btDetail.metrics.sharpe_ci_low) }}, {{ formatBtRatio(btDetail.metrics.sharpe_ci_high) }}]
+                            </span>
+                        </div>
+                        <div class="flex justify-between">
+                            <span class="opacity-75">Sortino / Rademacher p:</span>
+                            <span class="font-mono font-bold">
+                                {{ formatBtRatio(btDetail.metrics.sortino_annualized) }} / {{ formatBtPVal(btDetail.metrics.p_value_return_one_sided_rademacher) }}
+                            </span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Pillar 3: Risk Control (MDD, Calmar, Underwater Sessions) -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold uppercase tracking-wider" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.kpi_risk', '3. 最大回撤與水下期間') }}
+                        </span>
+                        <span class="px-2 py-0.5 rounded text-xs font-mono font-bold"
+                              :class="isDark ? 'bg-rose-500/15 text-rose-300' : 'bg-rose-50 text-[#991B1B]'">
+                            MDD
+                        </span>
+                    </div>
+                    <div class="text-2xl font-black font-mono tabular-nums" :class="isDark ? 'text-rose-400' : 'text-[#991B1B]'">
+                        {{ formatBtPct(btDetail.metrics.max_drawdown, false) }}
+                    </div>
+                    <div class="space-y-1 text-xs pt-1 border-t" :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
+                        <div class="flex justify-between">
+                            <span class="opacity-75">Calmar Ratio:</span>
+                            <span class="font-mono font-bold">{{ formatBtRatio(btDetail.metrics.calmar_ratio) }}</span>
+                        </div>
+                        <div class="flex justify-between items-center gap-1">
+                            <span class="opacity-75">{{ t('btp.underwater', '最長水下:') }}</span>
+                            <span class="font-mono font-bold">
+                                {{ formatBtInt(btDetail.metrics.max_underwater_sessions) }} sessions
+                                <span v-if="btDetail.metrics.max_underwater_is_right_censored"
+                                      class="ml-1 px-1.5 py-0.5 rounded text-xs font-bold bg-[#FFB010] text-[#2B251A]">
+                                    {{ t('btp.right_censored', '右設限') }}
+                                </span>
+                            </span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Pillar 4: Sample Size, Capacity Basis & Risk-Free Basis -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold uppercase tracking-wider" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.kpi_basis', '4. 樣本與驗證基準') }}
+                        </span>
+                        <span class="px-2 py-0.5 rounded text-xs font-mono font-bold"
+                              :class="isDark ? 'bg-[#16181D] text-slate-300' : 'bg-[#FFF0CC] text-[#2B251A]'">
+                            {{ btDetail.market }} / {{ btDetail.currency }}
+                        </span>
+                    </div>
+                    <div class="text-2xl font-black font-mono tabular-nums" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        {{ formatBtInt(btDetail.metrics.sample_count) }} <span class="text-sm font-bold opacity-70">sessions</span>
+                    </div>
+                    <div class="space-y-1 text-xs pt-1 border-t" :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
+                        <div class="flex justify-between gap-2">
+                            <span class="opacity-75 shrink-0">Capacity:</span>
+                            <span class="font-mono font-bold truncate">{{ btDetail.metrics.capacity_basis || 'N/A (資料不足)' }}</span>
+                        </div>
+                        <div class="flex justify-between gap-2">
+                            <span class="opacity-75 shrink-0">Risk-Free:</span>
+                            <span class="font-mono font-bold truncate">{{ btDetail.metrics.risk_free_basis || 'N/A (資料不足)' }}</span>
+                        </div>
+                        <div class="flex justify-between gap-2">
+                            <span class="opacity-75 shrink-0">Total / Bench:</span>
+                            <span class="font-mono font-bold truncate">
+                                {{ formatBtPct(btDetail.metrics.total_return, true) }} / {{ formatBtPct(btDetail.metrics.benchmark_return, true) }}
+                            </span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Chart.js: Strategy NAV vs Benchmark Equity Curve -->
+            <div class="p-4 sm:p-5 rounded-2xl border space-y-3"
+                 :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <div>
+                        <h3 class="text-base font-black flex items-center space-x-2" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                            <span class="material-symbols-outlined text-[20px] text-amber-500" aria-hidden="true">show_chart</span>
+                            <span>{{ t('btp.nav_chart_title', '策略淨值曲線 vs 同幣別大盤基準') }} ({{ btDetail.metrics.benchmark_symbol }})</span>
+                        </h3>
+                        <p class="text-xs mt-0.5" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.nav_chart_sub', '未還原撮合與公司行動單計 NAV 對比含息總報酬基準') }}
+                            <span v-if="btDetail.data_snapshot_sha256" class="font-mono ml-2">
+                                · Snapshot: {{ btFormatSha(btDetail.data_snapshot_sha256) }}
+                            </span>
+                        </p>
+                    </div>
+                    <span v-if="btDetail.metrics.benchmark_unavailable"
+                          class="px-2.5 py-1 rounded-lg text-xs font-bold border self-start"
+                          :class="isDark ? 'bg-amber-500/15 text-amber-300 border-amber-500/40' : 'bg-[#FFF0CC] text-[#9A3412] border-[#9A3412]'">
+                        benchmark_unavailable ({{ t('btp.bench_na', '基準資料不足，僅繪製策略淨值') }})
+                    </span>
+                </div>
+
+                <div v-if="btDetail.equityCurve && btDetail.equityCurve.dates.length > 0" class="relative h-64 sm:h-80 w-full">
+                    <canvas id="btEquityChartCanvas" aria-label="回測淨值曲線對比大盤基準折線圖"></canvas>
+                </div>
+                <div v-else class="h-40 flex items-center justify-center rounded-xl border border-dashed text-sm font-medium"
+                     :class="isDark ? 'border-[#262626] text-slate-400' : 'border-[#DDC58B] text-[#5C5038]'">
+                    N/A (資料不足) — {{ t('btp.no_curve', '此回測紀錄尚無逐日淨值序列') }}
+                </div>
+            </div>
+
+            <!-- Capacity Sweep Table -->
+            <div class="p-4 sm:p-5 rounded-2xl border space-y-3"
+                 :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-base font-black flex items-center space-x-2" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        <span class="material-symbols-outlined text-[20px] text-amber-500" aria-hidden="true">speed</span>
+                        <span>{{ t('btp.capacity_title', '多資金規模容量壓力掃描 (Capacity Sweep)') }}</span>
+                    </h3>
+                    <span class="text-xs" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                        {{ t('btp.capacity_note', '揭露閒置現金權重、訂單與名目受限比例及實測滑價') }}
+                    </span>
+                </div>
+
+                <div v-if="btDetail.capacitySweep && btDetail.capacitySweep.length > 0">
+                    <div role="region" tabindex="0" aria-label="容量掃描表" class="hidden md:block overflow-x-auto rounded-xl border"
+                         :class="isDark ? 'border-[#262626]' : 'border-[#DDC58B]'">
+                        <table class="w-full text-left text-sm border-collapse whitespace-nowrap">
+                            <thead class="text-xs font-bold uppercase"
+                                   :class="isDark ? 'bg-[#16181D] text-slate-300' : 'bg-[#FFF0CC] text-[#2B251A]'">
+                                <tr>
+                                    <th class="px-3 py-2">{{ t('btp.cap_capital', '初始資金規模') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.cap_ret', '淨報酬') }}</th>
+                                    <th class="px-3 py-2 text-right">Alpha</th>
+                                    <th class="px-3 py-2 text-right">Sharpe</th>
+                                    <th class="px-3 py-2 text-right">MDD</th>
+                                    <th class="px-3 py-2 text-right">avg_cash_weight</th>
+                                    <th class="px-3 py-2 text-right">order_constrained</th>
+                                    <th class="px-3 py-2 text-right">notional_constrained</th>
+                                    <th class="px-3 py-2 text-right">slippage (bps)</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y" :class="isDark ? 'divide-[#262626]' : 'divide-[#E6D2A3]'">
+                                <tr v-for="(row, idx) in btDetail.capacitySweep" :key="idx"
+                                    :class="isDark ? 'text-slate-200' : 'bg-[#FFFDF7] text-[#2B251A]'">
+                                    <td class="px-3 py-2 font-mono font-bold">{{ formatBtCurrency(row.initial_cash ?? row.capital, btDetail.currency) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.net_return ?? row.total_return, true) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.capm_alpha_annualized ?? row.alpha, true) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(row.sharpe_annualized ?? row.sharpe) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.max_drawdown, false) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.avg_cash_weight, false) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.order_constrained_ratio, false) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.notional_constrained_ratio, false) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(row.filled_avg_slippage_bps) }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <!-- Mobile Cards for Capacity Sweep -->
+                    <div class="block md:hidden space-y-2.5">
+                        <div v-for="(row, idx) in btDetail.capacitySweep" :key="'cap-m-' + idx"
+                             class="p-3 rounded-xl border text-xs space-y-1.5"
+                             :class="isDark ? 'bg-[#16181D] border-[#262626]' : 'bg-[#FFFDF7] border-[#DDC58B]'">
+                            <div class="flex justify-between font-mono font-black text-sm">
+                                <span>{{ formatBtCurrency(row.initial_cash ?? row.capital, btDetail.currency) }}</span>
+                                <span>Sharpe {{ formatBtRatio(row.sharpe_annualized ?? row.sharpe) }}</span>
+                            </div>
+                            <div class="grid grid-cols-2 gap-1 font-mono">
+                                <span>Ret: {{ formatBtPct(row.net_return ?? row.total_return, true) }}</span>
+                                <span>MDD: {{ formatBtPct(row.max_drawdown, false) }}</span>
+                                <span>Cash: {{ formatBtPct(row.avg_cash_weight, false) }}</span>
+                                <span>Slip: {{ formatBtRatio(row.filled_avg_slippage_bps) }} bps</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div v-else class="text-xs py-2" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                    N/A (資料不足) — {{ t('btp.no_capacity', '此回測未包含多資金容量掃描資料') }}
+                </div>
+            </div>
+
+            <!-- Multi-Strategy Arena Comparison Table + Segments Audit Table -->
+            <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                <!-- Multi-Strategy Arena Table -->
+                <div class="p-4 sm:p-5 rounded-2xl border space-y-3"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div>
+                        <h3 class="text-base font-black flex items-center space-x-2" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                            <span class="material-symbols-outlined text-[20px] text-amber-500" aria-hidden="true">leaderboard</span>
+                            <span>{{ t('btp.arena_title', '多策略同台 PK 表 (Arena)') }}</span>
+                        </h3>
+                        <p class="text-xs mt-0.5" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.arena_sub', '嚴格區分預訓練污染區段與純淨 OOS 區段，污染段不計入純淨勝者排名') }}
+                        </p>
+                    </div>
+
+                    <div v-if="btDetail.arenaComparison && btDetail.arenaComparison.length > 0"
+                         role="region" tabindex="0" aria-label="多策略同台比較表"
+                         class="overflow-x-auto rounded-xl border"
+                         :class="isDark ? 'border-[#262626]' : 'border-[#DDC58B]'">
+                        <table class="w-full text-left text-sm border-collapse whitespace-nowrap">
+                            <thead class="text-xs font-bold uppercase"
+                                   :class="isDark ? 'bg-[#16181D] text-slate-300' : 'bg-[#FFF0CC] text-[#2B251A]'">
+                                <tr>
+                                    <th class="px-3 py-2">{{ t('btp.arena_strat', '策略 / 模型') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.arena_seg', '區段狀態') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.arena_cov', '訊號覆蓋率') }}</th>
+                                    <th class="px-3 py-2 text-right">Alpha</th>
+                                    <th class="px-3 py-2 text-right">Sharpe</th>
+                                    <th class="px-3 py-2 text-right">MDD</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y" :class="isDark ? 'divide-[#262626]' : 'divide-[#E6D2A3]'">
+                                <tr v-for="(row, idx) in btDetail.arenaComparison" :key="idx"
+                                    :class="row.pretraining_contaminated
+                                        ? (isDark ? 'bg-amber-500/5 text-slate-300' : 'bg-[#FFF0CC]/40 text-[#2B251A]')
+                                        : (isDark ? 'text-slate-200' : 'bg-[#FFFDF7] text-[#2B251A]')">
+                                    <td class="px-3 py-2 font-bold">
+                                        <div>{{ row.strategy_name }}</div>
+                                        <div v-if="row.common_window_start || row.common_window_end" class="text-xs font-mono opacity-75">
+                                            {{ row.common_window_start || '—' }} ~ {{ row.common_window_end || '—' }}
+                                        </div>
+                                    </td>
+                                    <td class="px-3 py-2">
+                                        <span class="px-2 py-0.5 rounded text-xs font-bold"
+                                              :class="row.pretraining_contaminated
+                                                  ? (isDark ? 'bg-amber-500/20 text-amber-300' : 'bg-[#FFB010] text-[#2B251A]')
+                                                  : (isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-[#065F46]')">
+                                            {{ row.pretraining_contaminated ? t('btp.seg_contaminated', '預訓練污染 (排除排名)') : t('btp.seg_clean', '純淨 OOS') }}
+                                        </span>
+                                    </td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.signal_coverage_ratio, false) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.capm_alpha_annualized, true) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(row.sharpe_annualized) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(row.max_drawdown, false) }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div v-else class="text-xs py-2" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                        N/A (資料不足) — {{ t('btp.no_arena', '此回測未包含多策略同台比較資料') }}
+                    </div>
+                </div>
+
+                <!-- Segments Audit Table -->
+                <div class="p-4 sm:p-5 rounded-2xl border space-y-3"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div>
+                        <h3 class="text-base font-black flex items-center space-x-2" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                            <span class="material-symbols-outlined text-[20px] text-amber-500" aria-hidden="true">segment</span>
+                            <span>{{ t('btp.segments_title', '區段級污染稽核表 (Segments Audit)') }}</span>
+                        </h3>
+                        <p class="text-xs mt-0.5" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.segments_sub', '依 model_weight_cutoff_date 拆切 contaminated 與 post_cutoff 區段統計') }}
+                        </p>
+                    </div>
+
+                    <div v-if="btDetail.segments && btDetail.segments.length > 0"
+                         role="region" tabindex="0" aria-label="區段污染稽核表"
+                         class="overflow-x-auto rounded-xl border"
+                         :class="isDark ? 'border-[#262626]' : 'border-[#DDC58B]'">
+                        <table class="w-full text-left text-sm border-collapse whitespace-nowrap">
+                            <thead class="text-xs font-bold uppercase"
+                                   :class="isDark ? 'bg-[#16181D] text-slate-300' : 'bg-[#FFF0CC] text-[#2B251A]'">
+                                <tr>
+                                    <th class="px-3 py-2">{{ t('btp.seg_name', '區段') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.seg_dates', '起迄日') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.seg_flag', '污染標記') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.arena_cov', '覆蓋率') }}</th>
+                                    <th class="px-3 py-2 text-right">Alpha</th>
+                                    <th class="px-3 py-2 text-right">Sharpe</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y" :class="isDark ? 'divide-[#262626]' : 'divide-[#E6D2A3]'">
+                                <tr v-for="(seg, idx) in btDetail.segments" :key="idx"
+                                    :class="isDark ? 'text-slate-200' : 'bg-[#FFFDF7] text-[#2B251A]'">
+                                    <td class="px-3 py-2 font-mono font-bold">{{ seg.segment_name }}</td>
+                                    <td class="px-3 py-2 font-mono text-xs">{{ seg.start_date || '—' }} ~ {{ seg.end_date || '—' }}</td>
+                                    <td class="px-3 py-2">
+                                        <span class="px-2 py-0.5 rounded text-xs font-bold"
+                                              :class="seg.pretraining_contaminated
+                                                  ? (isDark ? 'bg-amber-500/20 text-amber-300' : 'bg-[#FFB010] text-[#2B251A]')
+                                                  : (isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-[#065F46]')">
+                                            {{ seg.pretraining_contaminated ? 'contaminated' : 'post_cutoff (clean)' }}
+                                        </span>
+                                    </td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(seg.signal_coverage_ratio, false) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(seg.capm_alpha_annualized, true) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(seg.sharpe_annualized) }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div v-else class="text-xs py-2" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                        N/A (資料不足) — {{ t('btp.no_segments', '此回測未額外拆切區段紀錄') }}
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION B: PAPER PORTFOLIO (模擬盤投資組合・唯讀觀測)                   -->
+    <!-- ===================================================================== -->
+    <section class="space-y-4 pt-4 border-t"
+             :class="isDark ? 'border-[#262626]' : 'border-[#DDC58B]'"
+             aria-labelledby="btp-paper-heading">
+
+        <div class="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-3">
+            <div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="material-symbols-outlined text-[22px] text-emerald-500" aria-hidden="true">account_balance_wallet</span>
+                    <h2 id="btp-paper-heading" class="text-lg sm:text-xl font-black" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        {{ t('btp.paper_section_title', '二、模擬盤投資組合與崩潰恢復帳本') }}
+                    </h2>
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-black uppercase border"
+                          :class="isDark ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' : 'bg-emerald-100 text-[#065F46] border-emerald-700/40'">
+                        SIMULATED
+                    </span>
+                </div>
+                <p class="text-xs mt-1" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                    {{ t('btp.paper_section_sub', '唯讀查詢模擬帳戶淨值、持倉風控水位、凍結策略設定指紋與歷史成交明細（不含任何交易下單或重設功能）') }}
+                </p>
+            </div>
+
+            <!-- Account Selector / Input Bar (GET only) -->
+            <div class="flex flex-wrap items-end gap-2">
+                <div>
+                    <label for="btp-account-id-input" class="block text-xs font-bold mb-1" :class="isDark ? 'text-slate-300' : 'text-[#5C5038]'">
+                        {{ t('btp.account_id_label', '模擬帳戶代碼 (account_id)') }}
+                    </label>
+                    <input id="btp-account-id-input"
+                           type="text"
+                           v-model="paperAccountInput"
+                           @keyup.enter="selectPaperAccount(paperAccountInput)"
+                           placeholder="tw_main / us_main"
+                           class="w-44 sm:w-52 px-3 py-1.5 rounded-xl border text-sm font-mono font-bold outline-none"
+                           :class="isDark ? 'bg-[#16181D] border-[#374151] text-white focus:border-amber-500' : 'bg-[#FFFEFA] border-[#6B5B38] text-[#2B251A] focus:border-[#9A3412]'" />
+                </div>
+                <button type="button"
+                        @click="selectPaperAccount(paperAccountInput)"
+                        :disabled="paperLoading"
+                        class="min-h-[38px] px-4 py-1.5 rounded-xl text-sm font-black bg-[#FFB010] hover:bg-[#F2A600] text-[#2B251A] border border-[#2B251A] transition-colors cursor-pointer disabled:opacity-50">
+                    {{ t('btp.load_account', '查詢帳戶') }}
+                </button>
+                <div class="flex items-center gap-1.5">
+                    <button v-for="preset in ['tw_main', 'us_main']" :key="preset"
+                            type="button"
+                            @click="selectPaperAccount(preset)"
+                            class="px-2.5 py-1.5 rounded-lg border text-xs font-mono font-bold transition-colors cursor-pointer"
+                            :class="paperAccountId === preset
+                                ? (isDark ? 'bg-amber-500/20 border-amber-500 text-amber-300' : 'bg-[#FFB010] border-[#2B251A] text-[#2B251A]')
+                                : (isDark ? 'bg-[#16181D] border-[#262626] text-slate-300 hover:bg-[#262626]' : 'bg-[#FFFDF7] border-[#DDC58B] text-[#5C5038] hover:bg-[#FFF0CC]')">
+                        {{ preset }}
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Paper Error / 401 / 404 / 503 Graceful Card -->
+        <div v-if="paperError"
+             class="p-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+             :class="paperErrorStatus === 401 ? (isDark ? 'bg-amber-500/10 border-amber-500/40 text-amber-300' : 'bg-[#FFF9E8] border-[#9A3412] text-[#2B251A]') : (paperErrorStatus === 503 ? (isDark ? 'bg-rose-500/10 border-rose-500/40 text-rose-300' : 'bg-rose-50 border-rose-400 text-[#991B1B]') : (isDark ? 'bg-[#0D0E11] border-[#262626] text-slate-300' : 'bg-[#FFF9E8] border-[#DDC58B] text-[#2B251A]'))"
+             role="status">
+            <div class="flex items-start space-x-3">
+                <span class="material-symbols-outlined text-[22px] shrink-0 mt-0.5" aria-hidden="true">
+                    {{ paperErrorStatus === 401 ? 'lock' : (paperErrorStatus === 503 ? 'hourglass_top' : 'account_balance_wallet') }}
+                </span>
+                <div>
+                    <div class="text-sm font-black">{{ paperError }}</div>
+                    <div class="text-xs mt-0.5 opacity-85">
+                        <span v-if="paperErrorStatus === 401">{{ t('btp.paper_hint_401', '此模擬帳戶未列於公開白名單，請輸入授權 API Key 後重新查詢。') }}</span>
+                        <span v-else-if="paperErrorStatus === 503">{{ t('btp.hint_503', '後端目前正在執行離線寫入，唯讀查詢將於鎖定釋放後恢復。') }}</span>
+                        <span v-else>{{ t('btp.paper_hint_404', '找不到此模擬帳戶，請確認 account_id 是否已建立或切換其他帳戶代碼。') }}</span>
+                    </div>
+                </div>
+            </div>
+            <button type="button"
+                    @click="loadPaperPortfolioData()"
+                    class="self-start sm:self-auto px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer shrink-0"
+                    :class="isDark ? 'bg-[#16181D] border-[#374151] text-white hover:bg-[#262626]' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A] hover:bg-[#FFF0CC]'">
+                {{ t('btp.retry', '重試查詢') }}
+            </button>
+        </div>
+
+        <!-- Paper Loading State -->
+        <div v-else-if="paperLoading && !paperSummary"
+             class="p-6 rounded-2xl border text-center text-sm font-bold flex items-center justify-center space-x-2"
+             :class="isDark ? 'bg-[#0D0E11] border-[#262626] text-slate-300' : 'bg-[#FFF9E8] border-[#DDC58B] text-[#2B251A]'">
+            <span class="material-symbols-outlined text-[20px] animate-spin text-emerald-500" aria-hidden="true">sync</span>
+            <span>{{ t('btp.loading_paper', '載入模擬帳戶總覽與交易帳本中...') }}</span>
+        </div>
+
+        <!-- Paper Account Loaded Content -->
+        <div v-if="paperSummary && !paperError" class="space-y-5">
+
+            <!-- Account Overview + Kill-Switch + Frozen Hash Cards -->
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                <!-- Total Equity & Return -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold uppercase" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.paper_equity', '總淨值 (Total Equity)') }}
+                        </span>
+                        <span class="px-2 py-0.5 rounded text-xs font-mono font-black"
+                              :class="isDark ? 'bg-emerald-500/15 text-emerald-300' : 'bg-emerald-100 text-[#065F46]'">
+                            SIMULATED · {{ paperSummary.market }}
+                        </span>
+                    </div>
+                    <div class="text-2xl font-black font-mono tabular-nums" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        {{ formatBtCurrency(paperSummary.total_equity, paperSummary.currency) }}
+                    </div>
+                    <div class="flex justify-between text-xs pt-1 border-t" :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
+                        <span class="opacity-75">{{ t('btp.paper_return', '累計報酬:') }}</span>
+                        <span class="font-mono font-bold"
+                              :class="paperSummary.total_return !== null && paperSummary.total_return >= 0
+                                  ? (isDark ? 'text-[#24D97A]' : 'text-[#065F46]')
+                                  : (isDark ? 'text-rose-400' : 'text-[#991B1B]')">
+                            {{ formatBtPct(paperSummary.total_return, true) }}
+                        </span>
+                    </div>
+                </div>
+
+                <!-- Cash & Positions Value -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div class="text-xs font-bold uppercase" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                        {{ t('btp.paper_allocation', '現金與持倉市值') }}
+                    </div>
+                    <div class="space-y-1 text-sm font-mono">
+                        <div class="flex justify-between">
+                            <span class="text-xs opacity-75 font-sans">{{ t('btp.paper_cash', '可用現金:') }}</span>
+                            <span class="font-bold">{{ formatBtCurrency(paperSummary.cash, paperSummary.currency) }}</span>
+                        </div>
+                        <div class="flex justify-between">
+                            <span class="text-xs opacity-75 font-sans">{{ t('btp.paper_pos_val', '持倉市值:') }}</span>
+                            <span class="font-bold">{{ formatBtCurrency(paperSummary.positions_value, paperSummary.currency) }}</span>
+                        </div>
+                        <div class="flex justify-between pt-1 border-t text-xs" :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
+                            <span class="opacity-75 font-sans">{{ t('btp.paper_pnl', '已實現 / 未實現:') }}</span>
+                            <span class="font-bold">
+                                {{ formatBtCurrency(paperSummary.realized_pnl, paperSummary.currency) }} / {{ formatBtCurrency(paperSummary.unrealized_pnl, paperSummary.currency) }}
+                            </span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Drawdown & Kill-Switch Status -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="paperSummary.kill_switch_active === true
+                         ? (isDark ? 'bg-rose-500/10 border-rose-500/50' : 'bg-rose-50 border-rose-500 shadow-sm')
+                         : (isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm')">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold uppercase" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.paper_killswitch', '回撤與 Kill-Switch') }}
+                        </span>
+                        <span class="px-2 py-0.5 rounded-full text-xs font-black"
+                              :class="paperSummary.kill_switch_active === true
+                                  ? (isDark ? 'bg-rose-500/30 text-rose-200' : 'bg-rose-600 text-white')
+                                  : (paperSummary.kill_switch_active === false
+                                      ? (isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-[#065F46]')
+                                      : (isDark ? 'bg-slate-800 text-slate-300' : 'bg-[#FFF0CC] text-[#5C5038]'))">
+                            {{ paperSummary.kill_switch_active === true
+                                ? t('btp.ks_active', '熔斷觸發中')
+                                : (paperSummary.kill_switch_active === false
+                                    ? t('btp.ks_normal', '風控正常')
+                                    : t('btp.ks_unknown', '未啟用 / 未知')) }}
+                        </span>
+                    </div>
+                    <div class="text-xl font-black font-mono tabular-nums" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        DD: {{ formatBtPct(paperSummary.drawdown, false) }}
+                        <span class="text-xs font-normal opacity-75">/ Max {{ formatBtPct(paperSummary.max_drawdown, false) }}</span>
+                    </div>
+                    <div class="text-xs pt-1 border-t truncate" :class="isDark ? 'border-[#262626] text-slate-300' : 'border-[#E6D2A3] text-[#5C5038]'">
+                        <span v-if="paperSummary.kill_switch_active && paperSummary.trigger_reason">
+                            {{ paperSummary.trigger_reason }}
+                        </span>
+                        <span v-else>
+                            Peak: {{ formatBtCurrency(paperSummary.peak_equity, paperSummary.currency) }}
+                        </span>
+                    </div>
+                </div>
+
+                <!-- Frozen Config SHA256 Binding -->
+                <div class="p-4 rounded-2xl border space-y-2"
+                     :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-xs font-bold uppercase" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ t('btp.paper_binding', '凍結策略指紋') }}
+                        </span>
+                        <span v-if="paperSummary.hash_verified !== null"
+                              class="px-2 py-0.5 rounded-full text-xs font-black flex items-center space-x-1"
+                              :class="paperSummary.hash_verified
+                                  ? (isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-[#065F46]')
+                                  : (isDark ? 'bg-rose-500/25 text-rose-300' : 'bg-rose-100 text-[#991B1B]')">
+                            <span class="material-symbols-outlined text-[14px]" aria-hidden="true">{{ paperSummary.hash_verified ? 'verified_user' : 'gpp_bad' }}</span>
+                            <span>{{ paperSummary.hash_verified ? t('btp.hash_ok', 'hash_verified') : t('btp.hash_fail', '指紋不符') }}</span>
+                        </span>
+                    </div>
+                    <div class="text-sm font-black truncate" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        {{ paperSummary.strategy_name || 'N/A (資料不足)' }}
+                    </div>
+                    <div class="space-y-0.5 text-xs font-mono pt-1 border-t" :class="isDark ? 'border-[#262626] text-slate-300' : 'border-[#E6D2A3] text-[#5C5038]'">
+                        <div class="truncate" :title="paperSummary.config_sha256 || ''">
+                            SHA256: {{ btFormatSha(paperSummary.config_sha256, 16) }}
+                        </div>
+                        <div v-if="paperSummary.source_run_id" class="truncate">
+                            Run: {{ paperSummary.source_run_id }}
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Paper Equity Curve Chart -->
+            <div class="p-4 sm:p-5 rounded-2xl border space-y-3"
+                 :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                <h3 class="text-base font-black flex items-center space-x-2" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                    <span class="material-symbols-outlined text-[20px] text-emerald-500" aria-hidden="true">ssid_chart</span>
+                    <span>{{ t('btp.paper_curve_title', '模擬帳戶歷史淨值走勢') }} ({{ paperSummary.account_id }})</span>
+                </h3>
+                <div v-if="paperCurveError"
+                     class="p-4 rounded-xl border text-xs font-bold flex items-center space-x-2"
+                     :class="isDark ? 'bg-rose-500/10 border-rose-500/40 text-rose-300' : 'bg-rose-50 border-rose-400 text-[#991B1B]'"
+                     role="status">
+                    <span class="material-symbols-outlined text-[18px] shrink-0" aria-hidden="true">error</span>
+                    <span>{{ paperCurveError }}</span>
+                </div>
+                <div v-else-if="paperEquityCurve && paperEquityCurve.dates.length > 0" class="relative h-56 sm:h-72 w-full">
+                    <canvas id="paperEquityChartCanvas" aria-label="模擬帳戶歷史淨值折線圖"></canvas>
+                </div>
+                <div v-else class="h-36 flex items-center justify-center rounded-xl border border-dashed text-sm font-medium"
+                     :class="isDark ? 'border-[#262626] text-slate-400' : 'border-[#DDC58B] text-[#5C5038]'">
+                    N/A (資料不足) — {{ t('btp.no_paper_curve', '尚無日終估值快照') }}
+                </div>
+            </div>
+
+            <!-- Current Positions Table -->
+            <div class="p-4 sm:p-5 rounded-2xl border space-y-3"
+                 :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-base font-black flex items-center space-x-2" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        <span class="material-symbols-outlined text-[20px] text-amber-500" aria-hidden="true">inventory_2</span>
+                        <span>{{ t('btp.positions_title', '模擬持倉明細與風控狀態') }}</span>
+                    </h3>
+                    <span class="text-xs font-mono font-bold" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                        {{ paperSummary.positions.length }} {{ t('btp.pos_unit', '檔持倉') }}
+                    </span>
+                </div>
+
+                <div v-if="paperSummary.positions && paperSummary.positions.length > 0">
+                    <!-- Desktop Positions Table -->
+                    <div role="region" tabindex="0" aria-label="模擬帳戶持倉明細" class="hidden md:block overflow-x-auto rounded-xl border"
+                         :class="isDark ? 'border-[#262626]' : 'border-[#DDC58B]'">
+                        <table class="w-full text-left text-sm border-collapse whitespace-nowrap">
+                            <thead class="text-xs font-bold uppercase"
+                                   :class="isDark ? 'bg-[#16181D] text-slate-300' : 'bg-[#FFF0CC] text-[#2B251A]'">
+                                <tr>
+                                    <th class="px-3 py-2">{{ t('btp.pos_ticker', '標的') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.pos_qty', '股數') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.pos_cost', '總成本 / 均價') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.pos_last', '最新價') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.pos_upnl', '未實現損益') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.pos_entry', '進場日') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.pos_hold', '持有 sessions') }}</th>
+                                    <th class="px-3 py-2 text-right">ATR</th>
+                                    <th class="px-3 py-2">{{ t('btp.pos_status', '風控狀態') }}</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y" :class="isDark ? 'divide-[#262626]' : 'divide-[#E6D2A3]'">
+                                <tr v-for="pos in paperSummary.positions" :key="pos.ticker"
+                                    :class="isDark ? 'text-slate-200' : 'bg-[#FFFDF7] text-[#2B251A]'">
+                                    <td class="px-3 py-2 font-mono font-black">{{ pos.ticker }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtInt(pos.quantity) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">
+                                        {{ formatBtCurrency(pos.total_cost, paperSummary.currency) }}
+                                        <span class="text-xs opacity-70">({{ formatBtRatio(pos.avg_cost) }})</span>
+                                    </td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(pos.last_price) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums font-bold"
+                                        :class="pos.unrealized_pnl !== null && pos.unrealized_pnl >= 0
+                                            ? (isDark ? 'text-[#24D97A]' : 'text-[#065F46]')
+                                            : (pos.unrealized_pnl !== null ? (isDark ? 'text-rose-400' : 'text-[#991B1B]') : '')">
+                                        {{ formatBtCurrency(pos.unrealized_pnl, paperSummary.currency) }}
+                                    </td>
+                                    <td class="px-3 py-2 font-mono text-xs">{{ pos.entry_session || 'N/A (資料不足)' }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtInt(pos.holding_sessions) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(pos.atr_value) }}</td>
+                                    <td class="px-3 py-2">
+                                        <span v-if="pos.pending_mandatory_exit"
+                                              class="px-2 py-0.5 rounded text-xs font-black bg-[#FFB010] text-[#2B251A] border border-[#2B251A]">
+                                            {{ t('btp.pending_exit', '待強制清倉') }}
+                                        </span>
+                                        <span v-else class="text-xs font-bold" :class="isDark ? 'text-emerald-400' : 'text-[#065F46]'">
+                                            {{ t('btp.pos_normal', '持有監控中') }}
+                                        </span>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <!-- Mobile Cards for Positions -->
+                    <div class="block md:hidden space-y-2.5">
+                        <div v-for="pos in paperSummary.positions" :key="'pos-m-' + pos.ticker"
+                             class="p-3 rounded-xl border text-xs space-y-1.5"
+                             :class="isDark ? 'bg-[#16181D] border-[#262626]' : 'bg-[#FFFDF7] border-[#DDC58B]'">
+                            <div class="flex items-center justify-between">
+                                <span class="font-mono font-black text-sm">{{ pos.ticker }}</span>
+                                <span v-if="pos.pending_mandatory_exit" class="px-2 py-0.5 rounded font-black bg-[#FFB010] text-[#2B251A]">
+                                    {{ t('btp.pending_exit', '待強制清倉') }}
+                                </span>
+                                <span v-else class="font-mono font-bold">{{ formatBtInt(pos.quantity) }} sh</span>
+                            </div>
+                            <div class="grid grid-cols-2 gap-1 font-mono">
+                                <span>Last: {{ formatBtRatio(pos.last_price) }}</span>
+                                <span>uPnL: {{ formatBtCurrency(pos.unrealized_pnl, paperSummary.currency) }}</span>
+                                <span>Entry: {{ pos.entry_session || 'N/A' }}</span>
+                                <span>Hold: {{ formatBtInt(pos.holding_sessions) }}d / ATR {{ formatBtRatio(pos.atr_value) }}</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div v-else class="text-xs py-2" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                    {{ t('btp.no_positions', '目前無持有部位（100% 現金）') }}
+                </div>
+            </div>
+
+            <!-- Paginated Paper Trades Table -->
+            <div class="p-4 sm:p-5 rounded-2xl border space-y-3"
+                 :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-base font-black flex items-center space-x-2" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        <span class="material-symbols-outlined text-[20px] text-amber-500" aria-hidden="true">receipt_long</span>
+                        <span>{{ t('btp.trades_title', '模擬成交與委託歷史 (唯讀分頁)') }}</span>
+                    </h3>
+                    <div class="flex items-center space-x-2 text-xs font-mono">
+                        <span :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                            {{ paperTrades.length > 0 ? (paperTradesOffset + 1) : 0 }}–{{ paperTradesOffset + paperTrades.length }} / {{ paperTradesTotal }}
+                        </span>
+                        <button type="button"
+                                @click="loadPaperTradesPage(Math.max(0, paperTradesOffset - paperTradesLimit))"
+                                :disabled="paperTradesOffset <= 0 || paperTradesLoading"
+                                class="px-3 py-1 rounded-lg border font-bold cursor-pointer disabled:opacity-40"
+                                :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-200' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A]'">
+                            {{ t('btp.prev', '上一頁') }}
+                        </button>
+                        <button type="button"
+                                @click="loadPaperTradesPage(paperTradesOffset + paperTradesLimit)"
+                                :disabled="(paperTradesOffset + paperTrades.length) >= paperTradesTotal || paperTradesLoading"
+                                class="px-3 py-1 rounded-lg border font-bold cursor-pointer disabled:opacity-40"
+                                :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-200' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A]'">
+                            {{ t('btp.next', '下一頁') }}
+                        </button>
+                    </div>
+                </div>
+
+                <div v-if="paperTradesError"
+                     class="p-4 rounded-xl border text-xs font-bold flex items-center space-x-2"
+                     :class="isDark ? 'bg-rose-500/10 border-rose-500/40 text-rose-300' : 'bg-rose-50 border-rose-400 text-[#991B1B]'"
+                     role="status">
+                    <span class="material-symbols-outlined text-[18px] shrink-0" aria-hidden="true">error</span>
+                    <span>{{ paperTradesError }}</span>
+                </div>
+                <div v-else-if="paperTrades.length > 0">
+                    <div role="region" tabindex="0" aria-label="模擬交易歷史表" class="hidden md:block overflow-x-auto rounded-xl border"
+                         :class="isDark ? 'border-[#262626]' : 'border-[#DDC58B]'">
+                        <table class="w-full text-left text-sm border-collapse whitespace-nowrap">
+                            <thead class="text-xs font-bold uppercase"
+                                   :class="isDark ? 'bg-[#16181D] text-slate-300' : 'bg-[#FFF0CC] text-[#2B251A]'">
+                                <tr>
+                                    <th class="px-3 py-2">{{ t('btp.tr_session', '交易日') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.tr_ticker', '標的') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.tr_side', '方向') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.tr_qty', '成交股數') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.tr_price', '成交價') }}</th>
+                                    <th class="px-3 py-2 text-right">{{ t('btp.tr_fee', '手續費 / 稅') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.tr_status', '狀態') }}</th>
+                                    <th class="px-3 py-2">{{ t('btp.tr_basis', '容量口徑') }}</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y" :class="isDark ? 'divide-[#262626]' : 'divide-[#E6D2A3]'">
+                                <tr v-for="tr in paperTrades" :key="tr.order_id"
+                                    :class="isDark ? 'text-slate-200' : 'bg-[#FFFDF7] text-[#2B251A]'">
+                                    <td class="px-3 py-2 font-mono text-xs">{{ tr.decision_session || '—' }}</td>
+                                    <td class="px-3 py-2 font-mono font-bold">{{ tr.ticker }}</td>
+                                    <td class="px-3 py-2">
+                                        <span class="px-2 py-0.5 rounded text-xs font-black uppercase"
+                                              :class="tr.side === 'buy'
+                                                  ? (isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-[#065F46]')
+                                                  : (isDark ? 'bg-rose-500/20 text-rose-300' : 'bg-rose-100 text-[#991B1B]')">
+                                            {{ tr.side }}
+                                        </span>
+                                    </td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtFilledQty(tr.filled_quantity) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtRatio(tr.fill_price) }}</td>
+                                    <td class="px-3 py-2 text-right font-mono tabular-nums text-xs">
+                                        {{ formatBtRatio(tr.commission) }} / {{ formatBtRatio(tr.tax) }}
+                                    </td>
+                                    <td class="px-3 py-2 font-mono text-xs">{{ tr.status }}</td>
+                                    <td class="px-3 py-2 font-mono text-xs">{{ tr.capacity_basis || 'N/A' }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <!-- Mobile Trades Cards -->
+                    <div class="block md:hidden space-y-2.5">
+                        <div v-for="tr in paperTrades" :key="'tr-m-' + tr.order_id"
+                             class="p-3 rounded-xl border text-xs space-y-1"
+                             :class="isDark ? 'bg-[#16181D] border-[#262626]' : 'bg-[#FFFDF7] border-[#DDC58B]'">
+                            <div class="flex items-center justify-between font-mono font-bold">
+                                <span>{{ tr.decision_session || '—' }} · {{ tr.ticker }}</span>
+                                <span class="uppercase" :class="tr.side === 'buy' ? 'text-emerald-500' : 'text-rose-500'">{{ tr.side }}</span>
+                            </div>
+                            <div class="flex justify-between font-mono">
+                                <span>{{ formatBtFilledQty(tr.filled_quantity) }} @ {{ formatBtRatio(tr.fill_price) }}</span>
+                                <span>{{ tr.status }}</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div v-else class="text-xs py-2" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                    {{ t('btp.no_trades', '尚無模擬成交紀錄') }}
+                </div>
+            </div>
+        </div>
+    </section>
+
+</div>

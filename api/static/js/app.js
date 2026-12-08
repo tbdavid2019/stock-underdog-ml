@@ -6,6 +6,34 @@
 import { ApiClient } from '/static/js/api-client.js';
 import { ChartManager } from '/static/js/chart-manager.js';
 import { fetchPortfolioRiskXray, fetchOptimizedWeights, formatRiskPercent } from '/static/js/risk-xray.js';
+import {
+    getStoredBacktestPaperApiKey,
+    setStoredBacktestPaperApiKey,
+    clearStoredBacktestPaperApiKey,
+    getStoredPaperAccountId,
+    setStoredPaperAccountId,
+    fetchBacktestRuns,
+    fetchBacktestRunDetail,
+    fetchPaperAccountSummary,
+    fetchPaperAccountTrades,
+    fetchPaperAccountEquityCurve,
+    normalizeBacktestRunsList,
+    normalizeBacktestRunDetail,
+    normalizePaperSummary,
+    normalizePaperTrades,
+    normalizePaperEquityCurve,
+    formatPct as btFormatPct,
+    formatRatio as btFormatRatio,
+    formatPValue as btFormatPValue,
+    formatInteger as btFormatInteger,
+    formatFilledQuantity as btFormatFilledQuantity,
+    formatCurrency as btFormatCurrency,
+    formatShortSha as btFormatShortSha,
+    renderBacktestEquityChart,
+    renderPaperEquityChart,
+    updateBacktestPaperChartsTheme,
+    destroyBacktestPaperCharts
+} from '/static/js/backtest-paper.js';
 
 const { createApp } = Vue;
 
@@ -19,6 +47,7 @@ const I18N_MESSAGES = {
         'nav.industry_chain': '產業圖譜',
         'nav.discovery': '前沿發現',
         'nav.podcast': 'Podcast 雷達',
+        'nav.backtest_paper': '回測模擬',
         'nav.alerts': '告警',
         'nav.workspace': '工作區:',
         'macro.risk_control': '大盤風控:',
@@ -85,7 +114,123 @@ const I18N_MESSAGES = {
         'sessions.offline': '跨市場即時狀態離線',
         'sessions.loading': '市場狀態載入中...',
         'common.close': '關閉',
-        'common.refresh': '重新整理'
+        'common.refresh': '重新整理',
+        'btp.eyebrow_note': '嚴格 Point-in-Time 防作弊稽核 × Newey-West HAC × 模擬盤唯讀觀測',
+        'btp.title': '回測證明 & 模擬盤',
+        'btp.subtitle': '本分頁嚴格遵守唯讀邊界（僅發起 GET 查詢，無任何開戶、重設資金、觸發調倉或真實下單控制項），以四大統計支柱與四項正交防作弊指標檢驗歷史回測與模擬帳戶。',
+        'btp.api_key_label': '私有端點授權金鑰 (X-API-Key，選填・僅暫存於瀏覽器 sessionStorage)',
+        'btp.api_key_active': '已設定金鑰 (sessionStorage)',
+        'btp.api_key_guest': '訪客模式 (僅公開模擬帳戶)',
+        'btp.api_key_placeholder': '輸入授權 API Key 以檢視私有回測與模擬帳戶（關閉分頁即自動清除）',
+        'btp.api_key_apply': '套用並查詢',
+        'btp.api_key_clear': '清除',
+        'btp.backtest_section_title': '一、歷史回測統計證明與防作弊稽核',
+        'btp.filter_all_markets': '全部市場 (TW / US)',
+        'btp.filter_all_types': '全部類型',
+        'btp.hint_401': '回測端點採 Fail-Closed 保護，請於上方輸入授權 API Key 後點擊「套用並查詢」。',
+        'btp.hint_503': '後端目前正在執行離線寫入，唯讀查詢將於鎖定釋放後恢復。',
+        'btp.hint_404_bt': '請確認是否已透過 CLI 執行歷史回測並持久化至 DuckDB，或嘗試切換篩選條件。',
+        'btp.retry': '重試查詢',
+        'btp.empty_runs': '尚無回測紀錄或模擬帳戶',
+        'btp.empty_runs_sub': '目前查詢條件下無可顯示的回測紀錄。',
+        'btp.select_run': '選擇檢視回測紀錄 (Run ID / 策略 / 類型 / 報告分級)',
+        'btp.prev': '上一頁',
+        'btp.next': '下一頁',
+        'btp.col_strategy': '策略',
+        'btp.col_type': '類型',
+        'btp.col_market': '市場',
+        'btp.col_range': '區間',
+        'btp.col_tier': '誠實分級 (Report Tier)',
+        'btp.loading_detail': '載入完整四支柱證明與淨值曲線中...',
+        'btp.tier_warning_title': '誠實分級警示：探索性含倖存者偏差重播',
+        'btp.tier_warning_body': '本回測採用現存免費歷史名單且缺乏完整歷史下市成分股報酬（no_survivorship_bias = false），長期績效可能存在倖存者高估偏差，僅供研究驗證參考。',
+        'btp.flag_pass': '通過',
+        'btp.flag_warn': '警示',
+        'btp.flag_pretrain_label': '無預訓練污染',
+        'btp.flag_pretrain_desc': '僅使用模型預訓練截止日之後的純淨樣本外區段',
+        'btp.flag_oos_label': '無樣本外選參',
+        'btp.flag_oos_desc': '參數凍結或嚴格於 In-Sample 視窗決定',
+        'btp.flag_surv_label': '無倖存者偏差',
+        'btp.flag_surv_desc': '涵蓋歷史下市成分股與下市結算報酬',
+        'btp.flag_lookahead_label': '嚴格 PIT 防前視',
+        'btp.flag_lookahead_desc': '雙軌時間戳與開盤撮合禁止未來資訊洩漏',
+        'btp.kpi_alpha': '1. CAPM 年化 Alpha (HAC)',
+        'btp.kpi_sharpe': '2. 超額 Sharpe & 顯著性',
+        'btp.sig_yes': '顯著',
+        'btp.sig_no': '未達顯著',
+        'btp.kpi_risk': '3. 最大回撤與水下期間',
+        'btp.underwater': '最長水下:',
+        'btp.right_censored': '右設限',
+        'btp.kpi_basis': '4. 樣本與驗證基準',
+        'btp.nav_chart_title': '策略淨值曲線 vs 同幣別大盤基準',
+        'btp.nav_chart_sub': '未還原撮合與公司行動單計 NAV 對比含息總報酬基準',
+        'btp.bench_na': '基準資料不足，僅繪製策略淨值',
+        'btp.no_curve': '此回測紀錄尚無逐日淨值序列',
+        'btp.capacity_title': '多資金規模容量壓力掃描 (Capacity Sweep)',
+        'btp.capacity_note': '揭露閒置現金權重、訂單與名目受限比例及實測滑價',
+        'btp.cap_capital': '初始資金規模',
+        'btp.cap_ret': '淨報酬',
+        'btp.no_capacity': '此回測未包含多資金容量掃描資料',
+        'btp.arena_title': '多策略同台 PK 表 (Arena)',
+        'btp.arena_sub': '嚴格區分預訓練污染區段與純淨 OOS 區段，污染段不計入純淨勝者排名',
+        'btp.arena_strat': '策略 / 模型',
+        'btp.arena_seg': '區段狀態',
+        'btp.arena_cov': '訊號覆蓋率',
+        'btp.seg_contaminated': '預訓練污染 (排除排名)',
+        'btp.seg_clean': '純淨 OOS',
+        'btp.no_arena': '此回測未包含多策略同台比較資料',
+        'btp.segments_title': '區段級污染稽核表 (Segments Audit)',
+        'btp.segments_sub': '依 model_weight_cutoff_date 拆切 contaminated 與 post_cutoff 區段統計',
+        'btp.seg_name': '區段',
+        'btp.seg_dates': '起迄日',
+        'btp.seg_flag': '污染標記',
+        'btp.no_segments': '此回測未額外拆切區段紀錄',
+        'btp.paper_section_title': '二、模擬盤投資組合與崩潰恢復帳本',
+        'btp.paper_section_sub': '唯讀查詢模擬帳戶淨值、持倉風控水位、凍結策略設定指紋與歷史成交明細（不含任何交易下單或重設功能）',
+        'btp.account_id_label': '模擬帳戶代碼 (account_id)',
+        'btp.load_account': '查詢帳戶',
+        'btp.paper_hint_401': '此模擬帳戶未列於公開白名單，請輸入授權 API Key 後重新查詢。',
+        'btp.paper_hint_404': '找不到此模擬帳戶，請確認 account_id 是否已建立或切換其他帳戶代碼。',
+        'btp.loading_paper': '載入模擬帳戶總覽與交易帳本中...',
+        'btp.paper_equity': '總淨值 (Total Equity)',
+        'btp.paper_return': '累計報酬:',
+        'btp.paper_allocation': '現金與持倉市值',
+        'btp.paper_cash': '可用現金:',
+        'btp.paper_pos_val': '持倉市值:',
+        'btp.paper_pnl': '已實現 / 未實現:',
+        'btp.paper_killswitch': '回撤與 Kill-Switch',
+        'btp.ks_active': '熔斷觸發中',
+        'btp.ks_normal': '風控正常',
+        'btp.ks_unknown': '未啟用 / 未知',
+        'btp.paper_binding': '凍結策略指紋',
+        'btp.hash_ok': 'hash_verified',
+        'btp.hash_fail': '指紋不符',
+        'btp.paper_curve_title': '模擬帳戶歷史淨值走勢',
+        'btp.no_paper_curve': '尚無日終估值快照',
+        'btp.positions_title': '模擬持倉明細與風控狀態',
+        'btp.pos_unit': '檔持倉',
+        'btp.pos_ticker': '標的',
+        'btp.pos_qty': '股數',
+        'btp.pos_cost': '總成本 / 均價',
+        'btp.pos_last': '最新價',
+        'btp.pos_upnl': '未實現損益',
+        'btp.pos_entry': '進場日',
+        'btp.pos_hold': '持有 sessions',
+        'btp.pos_status': '風控狀態',
+        'btp.pending_exit': '待強制清倉',
+        'btp.pos_normal': '持有監控中',
+        'btp.no_positions': '目前無持有部位（100% 現金）',
+        'btp.trades_title': '模擬成交與委託歷史 (唯讀分頁)',
+        'btp.tr_session': '交易日',
+        'btp.tr_ticker': '標的',
+        'btp.tr_side': '方向',
+        'btp.tr_qty': '成交股數',
+        'btp.tr_price': '成交價',
+        'btp.tr_fee': '手續費 / 稅',
+        'btp.tr_status': '狀態',
+        'btp.tr_basis': '容量口徑',
+        'btp.no_trades': '尚無模擬成交紀錄',
+        'btp.na_insufficient': 'N/A (資料不足)'
     },
     en: {
         'nav.dashboard': 'Dashboard',
@@ -94,6 +239,7 @@ const I18N_MESSAGES = {
         'nav.industry_chain': 'Supply Chain',
         'nav.discovery': 'Discovery',
         'nav.podcast': 'Podcasts',
+        'nav.backtest_paper': 'Backtest & Paper',
         'nav.alerts': 'Alerts',
         'nav.workspace': 'Workspace:',
         'macro.risk_control': 'Macro Regime:',
@@ -160,7 +306,123 @@ const I18N_MESSAGES = {
         'sessions.offline': 'Market status offline',
         'sessions.loading': 'Loading market sessions...',
         'common.close': 'Close',
-        'common.refresh': 'Refresh'
+        'common.refresh': 'Refresh',
+        'btp.eyebrow_note': 'Strict Point-in-Time Anti-Cheating Audit × Newey-West HAC × Read-Only Paper Ledger',
+        'btp.title': 'Backtest Proof & Paper Portfolio',
+        'btp.subtitle': 'Strictly read-only audit dashboard (GET requests only; zero account creation, cash reset, rebalance triggers, or broker order controls).',
+        'btp.api_key_label': 'Private Endpoint API Key (X-API-Key, optional · stored in sessionStorage only)',
+        'btp.api_key_active': 'API Key set (sessionStorage)',
+        'btp.api_key_guest': 'Guest mode (public paper accounts only)',
+        'btp.api_key_placeholder': 'Enter authorized API Key to view private backtests & paper accounts',
+        'btp.api_key_apply': 'Apply & Load',
+        'btp.api_key_clear': 'Clear',
+        'btp.backtest_section_title': '1. Backtest Statistical Proof & Anti-Cheating Audit',
+        'btp.filter_all_markets': 'All Markets (TW / US)',
+        'btp.filter_all_types': 'All Run Types',
+        'btp.hint_401': 'Backtest endpoints fail closed by default. Enter an authorized API Key above and click Apply & Load.',
+        'btp.hint_503': 'Backend write lock is busy. Read-only queries will resume once the lock is released.',
+        'btp.hint_404_bt': 'Run an offline backtest to persist results into DuckDB, or adjust filters.',
+        'btp.retry': 'Retry',
+        'btp.empty_runs': 'No Backtest Runs or Paper Accounts',
+        'btp.empty_runs_sub': 'No backtest runs found matching the current filters.',
+        'btp.select_run': 'Select Backtest Run (Run ID / Strategy / Type / Report Tier)',
+        'btp.prev': 'Prev',
+        'btp.next': 'Next',
+        'btp.col_strategy': 'Strategy',
+        'btp.col_type': 'Type',
+        'btp.col_market': 'Market',
+        'btp.col_range': 'Date Range',
+        'btp.col_tier': 'Report Tier',
+        'btp.loading_detail': 'Loading four-pillar proof metrics and equity curve...',
+        'btp.tier_warning_title': 'Honest Tier Disclosure: Exploratory Survivorship-Biased Replay',
+        'btp.tier_warning_body': 'This run uses surviving free-tier constituents without historical delisted returns (no_survivorship_bias = false). Long-horizon performance may be overstated.',
+        'btp.flag_pass': 'PASS',
+        'btp.flag_warn': 'WARN',
+        'btp.flag_pretrain_label': 'No Pretraining Contamination',
+        'btp.flag_pretrain_desc': 'Evaluated strictly on post-cutoff out-of-sample windows',
+        'btp.flag_oos_label': 'No OOS Param Selection',
+        'btp.flag_oos_desc': 'Parameters frozen or selected strictly inside In-Sample folds',
+        'btp.flag_surv_label': 'No Survivorship Bias',
+        'btp.flag_surv_desc': 'Includes historical delisted universe & delist returns',
+        'btp.flag_lookahead_label': 'Strict PIT Verified',
+        'btp.flag_lookahead_desc': 'Dual-track timestamps & open fills prevent lookahead',
+        'btp.kpi_alpha': '1. CAPM Annualized Alpha (HAC)',
+        'btp.kpi_sharpe': '2. Excess Sharpe & Significance',
+        'btp.sig_yes': 'Significant',
+        'btp.sig_no': 'Not Significant',
+        'btp.kpi_risk': '3. Max Drawdown & Underwater',
+        'btp.underwater': 'Max Underwater:',
+        'btp.right_censored': 'Right-Censored',
+        'btp.kpi_basis': '4. Sample & Audit Basis',
+        'btp.nav_chart_title': 'Strategy NAV vs Same-Currency Benchmark',
+        'btp.nav_chart_sub': 'Unadjusted execution NAV with single-counted corporate actions vs total-return benchmark',
+        'btp.bench_na': 'Benchmark unavailable; showing strategy NAV only',
+        'btp.no_curve': 'No daily equity curve series recorded for this run',
+        'btp.capacity_title': 'Multi-Capital Capacity Sweep',
+        'btp.capacity_note': 'Reports idle cash weight, order/notional constraint ratios, and realized slippage',
+        'btp.cap_capital': 'Initial Capital',
+        'btp.cap_ret': 'Net Return',
+        'btp.no_capacity': 'No capacity sweep data attached to this run',
+        'btp.arena_title': 'Multi-Strategy Arena Comparison',
+        'btp.arena_sub': 'Separates pretraining-contaminated segments from clean OOS; contaminated segments excluded from winner ranking',
+        'btp.arena_strat': 'Strategy / Model',
+        'btp.arena_seg': 'Segment Status',
+        'btp.arena_cov': 'Signal Coverage',
+        'btp.seg_contaminated': 'Contaminated (Excluded)',
+        'btp.seg_clean': 'Clean OOS',
+        'btp.no_arena': 'No multi-strategy arena comparison data attached',
+        'btp.segments_title': 'Segments Contamination Audit',
+        'btp.segments_sub': 'Splits contaminated vs post_cutoff windows by model_weight_cutoff_date',
+        'btp.seg_name': 'Segment',
+        'btp.seg_dates': 'Window',
+        'btp.seg_flag': 'Audit Flag',
+        'btp.no_segments': 'No split segment records for this run',
+        'btp.paper_section_title': '2. Simulated Paper Portfolio & Crash-Recovery Ledger',
+        'btp.paper_section_sub': 'Read-only inspection of simulated account equity, position risk state, frozen config hash, and paginated trades',
+        'btp.account_id_label': 'Paper Account ID (account_id)',
+        'btp.load_account': 'Load Account',
+        'btp.paper_hint_401': 'This account is not in the public whitelist. Enter an authorized API Key above and retry.',
+        'btp.paper_hint_404': 'Account not found. Check the account_id or switch to another simulated account.',
+        'btp.loading_paper': 'Loading simulated portfolio summary and ledger...',
+        'btp.paper_equity': 'Total Equity',
+        'btp.paper_return': 'Total Return:',
+        'btp.paper_allocation': 'Cash & Market Value',
+        'btp.paper_cash': 'Cash:',
+        'btp.paper_pos_val': 'Positions:',
+        'btp.paper_pnl': 'Realized / Unrealized:',
+        'btp.paper_killswitch': 'Drawdown & Kill-Switch',
+        'btp.ks_active': 'KILL-SWITCH ACTIVE',
+        'btp.ks_normal': 'Normal',
+        'btp.ks_unknown': 'Disabled / Unknown',
+        'btp.paper_binding': 'Frozen Config Fingerprint',
+        'btp.hash_ok': 'hash_verified',
+        'btp.hash_fail': 'Hash Mismatch',
+        'btp.paper_curve_title': 'Simulated Account Equity Curve',
+        'btp.no_paper_curve': 'No end-of-session equity snapshots yet',
+        'btp.positions_title': 'Simulated Positions & Risk State',
+        'btp.pos_unit': 'positions',
+        'btp.pos_ticker': 'Ticker',
+        'btp.pos_qty': 'Qty',
+        'btp.pos_cost': 'Cost / Avg',
+        'btp.pos_last': 'Last Price',
+        'btp.pos_upnl': 'Unrealized PnL',
+        'btp.pos_entry': 'Entry Session',
+        'btp.pos_hold': 'Holding Sessions',
+        'btp.pos_status': 'Risk State',
+        'btp.pending_exit': 'Pending Mandatory Exit',
+        'btp.pos_normal': 'Monitored',
+        'btp.no_positions': 'No open positions (100% Cash)',
+        'btp.trades_title': 'Simulated Trades History (Read-Only Paginated)',
+        'btp.tr_session': 'Session',
+        'btp.tr_ticker': 'Ticker',
+        'btp.tr_side': 'Side',
+        'btp.tr_qty': 'Filled Qty',
+        'btp.tr_price': 'Fill Price',
+        'btp.tr_fee': 'Fee / Tax',
+        'btp.tr_status': 'Status',
+        'btp.tr_basis': 'Capacity Basis',
+        'btp.no_trades': 'No simulated trades recorded yet',
+        'btp.na_insufficient': 'N/A (資料不足)'
     }
 };
 
@@ -591,6 +853,42 @@ export const app = createApp({
             discoveryLoading: false,
             discoverySelectedTheme: 'ALL',
             discoveryExpandedDossiers: {},
+
+            // Read-Only Backtest Proof & Paper Portfolio Tab State
+            btpApiKey: getStoredBacktestPaperApiKey(),
+            btpApiKeyInput: getStoredBacktestPaperApiKey(),
+            btpShowApiKey: false,
+            btMarketFilter: 'ALL',
+            btRunTypeFilter: 'ALL',
+            btRuns: [],
+            btRunsTotal: 0,
+            btRunsLimit: 20,
+            btRunsOffset: 0,
+            btRunsLoading: false,
+            btRunsError: '',
+            btRunsErrorStatus: null,
+            btSelectedRunId: '',
+            btDetail: null,
+            btDetailLoading: false,
+            btDetailError: '',
+            paperAccountId: getStoredPaperAccountId(),
+            paperAccountInput: getStoredPaperAccountId(),
+            paperLoading: false,
+            paperError: '',
+            paperErrorStatus: null,
+            paperSummary: null,
+            paperEquityCurve: null,
+            paperCurveError: '',
+            paperTrades: [],
+            paperTradesTotal: 0,
+            paperTradesLimit: 25,
+            paperTradesOffset: 0,
+            paperTradesLoading: false,
+            paperTradesError: '',
+            _btRunsRequestSeq: 0,
+            _btpDetailReqSeq: 0,
+            _paperRequestSeq: 0,
+            _btpTradesReqSeq: 0,
 
             pythonSnippet: `import requests\n\n# 取得多策略綜合優選推薦標的\nres = requests.get("${window.location.origin}/api/v1/predictions/resonance")\npicks = res.json().get("data", [])\nfor p in picks:\n    print(f"{p['ticker']} | 潛力:{p['potential']}% | 標籤:{p['tags']}")`
         };
@@ -1094,6 +1392,35 @@ export const app = createApp({
             // Return sorted descending (newest first for table display)
             return rows.reverse();
         },
+        btAuditBadges() {
+            const flags = (this.btDetail && this.btDetail.flags) || {};
+            return [
+                {
+                    key: 'no_pretraining_contamination',
+                    label: this.t('btp.flag_pretrain_label', '無預訓練污染'),
+                    desc: this.t('btp.flag_pretrain_desc', '僅使用模型預訓練截止日之後的純淨樣本外區段'),
+                    passed: Boolean(flags.no_pretraining_contamination)
+                },
+                {
+                    key: 'no_oos_parameter_selection',
+                    label: this.t('btp.flag_oos_label', '無樣本外選參'),
+                    desc: this.t('btp.flag_oos_desc', '參數凍結或嚴格於 In-Sample 視窗決定'),
+                    passed: Boolean(flags.no_oos_parameter_selection)
+                },
+                {
+                    key: 'no_survivorship_bias',
+                    label: this.t('btp.flag_surv_label', '無倖存者偏差'),
+                    desc: this.t('btp.flag_surv_desc', '涵蓋歷史下市成分股與下市結算報酬'),
+                    passed: Boolean(flags.no_survivorship_bias)
+                },
+                {
+                    key: 'no_lookahead_verified',
+                    label: this.t('btp.flag_lookahead_label', '嚴格 PIT 防前視'),
+                    desc: this.t('btp.flag_lookahead_desc', '雙軌時間戳與開盤撮合禁止未來資訊洩漏'),
+                    passed: Boolean(flags.no_lookahead_verified)
+                }
+            ];
+        },
         modelScorecard() {
             const rows = this.dailyHistoryRows;
             if (!rows || !rows.length) return null;
@@ -1297,6 +1624,7 @@ export const app = createApp({
             localStorage.setItem('theme', themeStr);
             this.applyTheme();
             chartManager.updateTheme(this.isDark);
+            updateBacktestPaperChartsTheme(this.isDark);
         },
         applyTheme() {
             const scheme = this.isDark ? 'dark' : 'light';
@@ -2059,6 +2387,7 @@ export const app = createApp({
             this.hideCompanyHover(true);
             if (this.activeTab !== tab) {
                 chartManager.destroyAll();
+                destroyBacktestPaperCharts();
             }
             this.activeTab = tab;
             this.updateUrl();
@@ -2088,6 +2417,244 @@ export const app = createApp({
                 this.loadIndustryChainData();
             } else if (tab === 'discovery') {
                 this.loadDiscoveryData();
+            } else if (tab === 'backtest_paper') {
+                this.loadBacktestAndPaperTab();
+            }
+        },
+        formatBtPct(val, signed = false) {
+            return btFormatPct(val, 2, this.t('btp.na_insufficient', 'N/A (資料不足)'), signed);
+        },
+        formatBtRatio(val) {
+            return btFormatRatio(val, 2, this.t('btp.na_insufficient', 'N/A (資料不足)'));
+        },
+        formatBtPVal(val) {
+            return btFormatPValue(val, this.t('btp.na_insufficient', 'N/A (資料不足)'));
+        },
+        formatBtInt(val) {
+            return btFormatInteger(val, this.t('btp.na_insufficient', 'N/A (資料不足)'));
+        },
+        formatBtFilledQty(val) {
+            return btFormatFilledQuantity(val, 'N/A');
+        },
+        formatBtCurrency(val, ccy) {
+            return btFormatCurrency(val, ccy, this.t('btp.na_insufficient', 'N/A (資料不足)'));
+        },
+        btFormatSha(sha, len = 12) {
+            return btFormatShortSha(sha, len);
+        },
+        applyBacktestPaperApiKey() {
+            const clean = String(this.btpApiKeyInput || '').trim();
+            setStoredBacktestPaperApiKey(clean);
+            this.btpApiKey = clean;
+            this.refreshBacktestAndPaper();
+        },
+        clearBacktestPaperApiKey() {
+            clearStoredBacktestPaperApiKey();
+            this.btpApiKey = '';
+            this.btpApiKeyInput = '';
+            this.refreshBacktestAndPaper();
+        },
+        loadBacktestAndPaperTab() {
+            this.loadBacktestRunsList(this.btRunsOffset || 0);
+            this.loadPaperPortfolioData();
+        },
+        refreshBacktestAndPaper() {
+            this.loadBacktestRunsList(this.btRunsOffset || 0);
+            this.loadPaperPortfolioData();
+        },
+        async loadBacktestRunsList(offset = 0) {
+            const reqId = ++this._btRunsRequestSeq;
+            this.btRunsLoading = true;
+            this.btRunsError = '';
+            this.btRunsErrorStatus = null;
+            this.btRunsOffset = Math.max(0, Number(offset) || 0);
+
+            try {
+                const payload = await fetchBacktestRuns({
+                    limit: this.btRunsLimit,
+                    offset: this.btRunsOffset,
+                    market: this.btMarketFilter,
+                    runType: this.btRunTypeFilter,
+                    apiKey: this.btpApiKey
+                });
+                if (reqId !== this._btRunsRequestSeq) return;
+                const normalized = normalizeBacktestRunsList(payload);
+                this.btRuns = normalized.runs;
+                this.btRunsTotal = normalized.total;
+
+                if (this.btRuns.length > 0) {
+                    const hasSelected = this.btSelectedRunId && this.btRuns.some(r => r.run_id === this.btSelectedRunId);
+                    const nextId = hasSelected ? this.btSelectedRunId : this.btRuns[0].run_id;
+                    this.selectBacktestRun(nextId);
+                } else {
+                    ++this._btpDetailReqSeq;
+                    this.btSelectedRunId = '';
+                    this.btDetail = null;
+                    destroyBacktestPaperCharts();
+                }
+            } catch (err) {
+                if (reqId !== this._btRunsRequestSeq) return;
+                ++this._btpDetailReqSeq;
+                this.btRuns = [];
+                this.btRunsTotal = 0;
+                this.btDetail = null;
+                this.btRunsErrorStatus = err?.status || null;
+                this.btRunsError = err?.message || '尚無回測紀錄或模擬帳戶';
+            } finally {
+                if (reqId === this._btRunsRequestSeq) {
+                    this.btRunsLoading = false;
+                }
+            }
+        },
+        async selectBacktestRun(runId) {
+            const cleanId = String(runId || '').trim();
+            if (!cleanId) return;
+            const reqId = ++this._btpDetailReqSeq;
+            this.btSelectedRunId = cleanId;
+            this.updateUrl(true);
+            this.btDetailLoading = true;
+            this.btDetailError = '';
+
+            try {
+                const payload = await fetchBacktestRunDetail(cleanId, { apiKey: this.btpApiKey });
+                if (reqId !== this._btpDetailReqSeq) return;
+                this.btDetail = normalizeBacktestRunDetail(payload);
+                this.$nextTick(() => {
+                    if (this.activeTab === 'backtest_paper' && this.btDetail?.equityCurve) {
+                        renderBacktestEquityChart(
+                            'btEquityChartCanvas',
+                            this.btDetail.equityCurve,
+                            this.isDark,
+                            this.currentLocale
+                        );
+                    }
+                });
+            } catch (err) {
+                if (reqId !== this._btpDetailReqSeq) return;
+                this.btDetail = null;
+                this.btDetailError = err?.message || '載入回測詳情失敗';
+            } finally {
+                if (reqId === this._btpDetailReqSeq) {
+                    this.btDetailLoading = false;
+                }
+            }
+        },
+        selectPaperAccount(accountId) {
+            const clean = String(accountId || '').trim() || 'tw_main';
+            this.paperAccountId = clean;
+            this.paperAccountInput = clean;
+            this.paperTradesOffset = 0;
+            setStoredPaperAccountId(clean);
+            this.updateUrl(true);
+            this.loadPaperPortfolioData();
+        },
+        async loadPaperPortfolioData() {
+            const accId = String(this.paperAccountId || 'tw_main').trim();
+            const reqId = ++this._paperRequestSeq;
+            const tradesReqId = ++this._btpTradesReqSeq;
+            this.paperLoading = true;
+            this.paperError = '';
+            this.paperErrorStatus = null;
+            this.paperCurveError = '';
+            this.paperTradesError = '';
+
+            try {
+                const [summaryRes, curveRes, tradesRes] = await Promise.allSettled([
+                    fetchPaperAccountSummary(accId, { apiKey: this.btpApiKey }),
+                    fetchPaperAccountEquityCurve(accId, { apiKey: this.btpApiKey }),
+                    fetchPaperAccountTrades(accId, {
+                        limit: this.paperTradesLimit,
+                        offset: this.paperTradesOffset,
+                        apiKey: this.btpApiKey
+                    })
+                ]);
+                if (reqId !== this._paperRequestSeq) return;
+
+                if (summaryRes.status === 'rejected') {
+                    throw summaryRes.reason;
+                }
+
+                this.paperSummary = normalizePaperSummary(summaryRes.value);
+
+                if (curveRes.status === 'fulfilled') {
+                    this.paperEquityCurve = normalizePaperEquityCurve(curveRes.value);
+                    this.paperCurveError = '';
+                } else {
+                    this.paperEquityCurve = null;
+                    this.paperCurveError = curveRes.reason?.message || '載入淨值曲線失敗';
+                    if (curveRes.reason?.status === 503 || (curveRes.reason?.status && curveRes.reason.status >= 500)) {
+                        this.showToast(this.paperCurveError, 'error');
+                    }
+                }
+
+                if (tradesReqId === this._btpTradesReqSeq) {
+                    if (tradesRes.status === 'fulfilled') {
+                        const normTrades = normalizePaperTrades(tradesRes.value);
+                        this.paperTrades = normTrades.trades;
+                        this.paperTradesTotal = normTrades.total;
+                        this.paperTradesError = '';
+                    } else {
+                        this.paperTrades = [];
+                        this.paperTradesTotal = 0;
+                        this.paperTradesError = tradesRes.reason?.message || '讀取交易明細失敗';
+                        if (tradesRes.reason?.status === 503 || (tradesRes.reason?.status && tradesRes.reason.status >= 500)) {
+                            this.showToast(this.paperTradesError, 'error');
+                        }
+                    }
+                }
+
+                this.$nextTick(() => {
+                    if (this.activeTab === 'backtest_paper' && this.paperEquityCurve) {
+                        renderPaperEquityChart(
+                            'paperEquityChartCanvas',
+                            this.paperEquityCurve,
+                            this.paperSummary?.currency || 'TWD',
+                            this.isDark,
+                            this.currentLocale
+                        );
+                    }
+                });
+            } catch (err) {
+                if (reqId !== this._paperRequestSeq) return;
+                this.paperSummary = null;
+                this.paperEquityCurve = null;
+                this.paperCurveError = '';
+                this.paperTrades = [];
+                this.paperTradesTotal = 0;
+                this.paperTradesError = '';
+                this.paperErrorStatus = err?.status || null;
+                this.paperError = err?.message || '尚無回測紀錄或模擬帳戶';
+            } finally {
+                if (reqId === this._paperRequestSeq) {
+                    this.paperLoading = false;
+                }
+            }
+        },
+        async loadPaperTradesPage(offset = 0) {
+            const accId = String(this.paperAccountId || 'tw_main').trim();
+            const reqId = ++this._btpTradesReqSeq;
+            const paperReqId = this._paperRequestSeq;
+            this.paperTradesOffset = Math.max(0, Number(offset) || 0);
+            this.paperTradesLoading = true;
+            this.paperTradesError = '';
+            try {
+                const payload = await fetchPaperAccountTrades(accId, {
+                    limit: this.paperTradesLimit,
+                    offset: this.paperTradesOffset,
+                    apiKey: this.btpApiKey
+                });
+                if (reqId !== this._btpTradesReqSeq || paperReqId !== this._paperRequestSeq) return;
+                const normTrades = normalizePaperTrades(payload);
+                this.paperTrades = normTrades.trades;
+                this.paperTradesTotal = normTrades.total;
+            } catch (err) {
+                if (reqId !== this._btpTradesReqSeq || paperReqId !== this._paperRequestSeq) return;
+                this.paperTradesError = err?.message || '讀取交易明細失敗';
+                this.showToast(this.paperTradesError, 'error');
+            } finally {
+                if (reqId === this._btpTradesReqSeq) {
+                    this.paperTradesLoading = false;
+                }
             }
         },
         async loadPodcastEpisodes() {
@@ -2606,6 +3173,13 @@ export const app = createApp({
                     if (this.selectedNodeTicker) {
                         params.set('ticker', this.selectedNodeTicker);
                     }
+                } else if (this.activeTab === 'backtest_paper') {
+                    if (this.btSelectedRunId) {
+                        params.set('run_id', this.btSelectedRunId);
+                    }
+                    if (this.paperAccountId) {
+                        params.set('account_id', this.paperAccountId);
+                    }
                 }
                 const queryStr = params.toString();
                 const newUrl = queryStr ? `${window.location.pathname}?${queryStr}` : window.location.pathname;
@@ -2628,7 +3202,7 @@ export const app = createApp({
                 if (!tab && tickerParam) {
                     this.activeTab = 'history';
                 } else {
-                    this.activeTab = (tab && ['dashboard', 'institutional', 'history', 'industry_chain', 'agent_hub', 'podcast', 'discovery'].includes(tab)) ? tab : 'dashboard';
+                    this.activeTab = (tab && ['dashboard', 'institutional', 'history', 'industry_chain', 'agent_hub', 'podcast', 'discovery', 'backtest_paper'].includes(tab)) ? tab : 'dashboard';
                 }
 
                 const strat = params.get('strategy');
@@ -2671,6 +3245,14 @@ export const app = createApp({
                     if (params.get('rel')) this.selectedRelationType = params.get('rel');
                     const indTicker = params.get('ticker') || params.get('focus') || params.get('node');
                     this.selectedNodeTicker = indTicker ? indTicker.trim().toUpperCase() : null;
+                } else if (tab === 'backtest_paper') {
+                    const urlRunId = params.get('run_id');
+                    const urlAccId = params.get('account_id');
+                    if (urlRunId) this.btSelectedRunId = urlRunId.trim();
+                    if (urlAccId) {
+                        this.paperAccountId = urlAccId.trim();
+                        this.paperAccountInput = urlAccId.trim();
+                    }
                 }
 
                 const wlShare = params.get('watchlist_share');
@@ -2734,6 +3316,8 @@ export const app = createApp({
                 this.loadPodcastTopics();
             } else if (this.activeTab === 'discovery') {
                 this.loadDiscoveryData();
+            } else if (this.activeTab === 'backtest_paper') {
+                this.loadBacktestAndPaperTab();
             }
         },
         copyShareLink() {
@@ -4680,6 +5264,8 @@ export const app = createApp({
             this.loadIndustryChainData();
         } else if (this.activeTab === 'discovery') {
             this.loadDiscoveryData();
+        } else if (this.activeTab === 'backtest_paper') {
+            this.loadBacktestAndPaperTab();
         } else {
             this.loadData();
         }

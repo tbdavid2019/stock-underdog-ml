@@ -71,6 +71,24 @@ def _sector_etf(sid: str, name: str, market: str, ticker: str, proxy_of: str) ->
     )
 
 
+def _commodity_etf(sid: str, name: str, ticker: str, proxy_of: str) -> SeriesDefinition:
+    return SeriesDefinition(
+        series_id=sid,
+        label=f"{name} (commodity ETF proxy)",
+        market="US",
+        unit="USD_per_share",
+        source="Yahoo Finance chart API",
+        source_code=ticker,
+        source_url=f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(ticker, safe='')}",
+        normalization="security_price",
+        permission="Public market quotes / Commodity ETF Proxy",
+        publication_rule="US market close 16:00 America/New_York; available 16:30",
+        status="verified",
+        status_detail=f"Commodity ETF proxy for {proxy_of} ({name}); not a direct spot/futures contract.",
+        proxy_of=proxy_of,
+    )
+
+
 def _yahoo(sid, name, market, ticker, unit, norm):
     pub_rule = {
         "TW": "TWSE market close 13:30 Asia/Taipei; available 14:00",
@@ -90,6 +108,14 @@ COVARIATE_REGISTRY: dict[str, SeriesDefinition] = {
     "UST_2Y": SeriesDefinition("UST_2Y", "US Treasury constant maturity 2Y", "US", "percent_per_annum", "FRED", "DGS2", "https://fred.stlouisfed.org/series/DGS2", "annualized_percent", "1976-06-01", "FRED public data; series-specific terms apply", "FRED observation date; conservative availability set next business day 08:00 America/New_York", "verified", "FRED CSV returned valid historical observations in live probe."),
     "UST_10Y": SeriesDefinition("UST_10Y", "US Treasury constant maturity 10Y", "US", "percent_per_annum", "FRED", "DGS10", "https://fred.stlouisfed.org/series/DGS10", "annualized_percent", "1962-01-02", "FRED public data; series-specific terms apply", "FRED observation date; conservative availability set next business day 08:00 America/New_York", "verified", "FRED CSV returned valid historical observations in live probe."),
     "UST_10Y_2Y": SeriesDefinition("UST_10Y_2Y", "US Treasury 10Y minus 2Y", "US", "percentage_points", "derived:FRED", "DGS10-DGS2", "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2,DGS10", "percentage_points", "1976-06-01", "derived from public FRED inputs", "available only after both input series; conservative next-business-day 08:00 ET", "verified", "Computed from annualized percentage levels; no ETF proxy."),
+    "EFFR": SeriesDefinition("EFFR", "Effective Federal Funds Rate", "US", "percent_per_annum", "FRED", "DFF", "https://fred.stlouisfed.org/series/DFF", "annualized_percent", "1954-07-01", "FRED public data; series-specific terms apply", "FRED DFF observation date; available next federal business day 08:00 America/New_York", "verified", "FRED DFF Effective Federal Funds Rate (percent_per_annum); convert via percent / 100.0 / 252.0 for daily risk-free return."),
+    "BROAD_USD": SeriesDefinition("BROAD_USD", "Trade Weighted U.S. Dollar Index: Broad, Goods and Services (broad USD proxy, not ICE DXY)", "US", "index_points", "FRED", "DTWEXBGS", "https://fred.stlouisfed.org/series/DTWEXBGS", "price_index", "2006-01-02", "FRED public data; series-specific terms apply", "FRED DTWEXBGS release; available next federal business day 08:00 America/New_York", "verified", "Explicitly a broad trade-weighted USD proxy (FRED DTWEXBGS), not ICE DXY.", proxy_of="USD Broad Index (not ICE DXY)"),
+    "HYG": SeriesDefinition("HYG", "iShares iBoxx $ High Yield Corporate Bond ETF (credit ETF leg)", "US", "USD_per_share", "Yahoo Finance chart API", "HYG", "https://query1.finance.yahoo.com/v8/finance/chart/HYG", "security_price", permission="Public market quotes / Yahoo Finance chart API", publication_rule="US market close 16:00 America/New_York; available 16:30", status="verified", status_detail="High-yield corporate bond ETF price series via Yahoo Finance chart API.", proxy_of="US High Yield Corporate Credit (ETF leg)"),
+    "IEF": SeriesDefinition("IEF", "iShares 7-10 Year Treasury Bond ETF (duration Treasury ETF leg)", "US", "USD_per_share", "Yahoo Finance chart API", "IEF", "https://query1.finance.yahoo.com/v8/finance/chart/IEF", "security_price", permission="Public market quotes / Yahoo Finance chart API", publication_rule="US market close 16:00 America/New_York; available 16:30", status="verified", status_detail="7-10Y US Treasury ETF price series via Yahoo Finance chart API.", proxy_of="US 7-10Y Treasury Bond (ETF leg)"),
+    "HYG_IEF_PRICE_RATIO": SeriesDefinition("HYG_IEF_PRICE_RATIO", "HYG/IEF adjusted total-return price-ratio proxy for credit risk appetite (not direct OAS bps)", "US", "price_ratio", "derived:Yahoo Finance", "HYG/IEF", "https://query1.finance.yahoo.com/v8/finance/chart/HYG", "price_ratio", permission="Derived from Yahoo Finance ETF prices; proxy only", publication_rule="US market close 16:00 America/New_York; available 16:30 after both HYG and IEF", status="verified", status_detail="Total-return price-ratio proxy (HYG_adj / IEF_adj) for credit risk appetite; NOT direct credit OAS bps.", proxy_of="Credit risk appetite (total-return price-ratio proxy, not OAS bps)"),
+    "GLD": _commodity_etf("GLD", "SPDR Gold Shares", "GLD", "Gold (ETF proxy)"),
+    "USO": _commodity_etf("USO", "United States Oil Fund", "USO", "WTI Crude Oil (ETF proxy)"),
+    "CPER": _commodity_etf("CPER", "United States Copper Index Fund", "CPER", "Copper (ETF proxy)"),
     "TOPIX": SeriesDefinition("TOPIX", "TOPIX price index", "JP", "index_points", "Yahoo Finance chart API", "^TOPX", "https://query1.finance.yahoo.com/v8/finance/chart/%5ETOPX", "price_index", permission="Yahoo Finance terms apply / Official JPX reference", publication_rule="JPX market close 15:30 Asia/Tokyo; available 16:00", status="verified", status_detail="TOPIX benchmark price index via Yahoo Finance chart API."),
     "N225": _yahoo("N225", "Nikkei 225 price index", "JP", "^N225", "index_points", "price_index"),
     "TWII": _yahoo("TWII", "Taiwan Weighted price index", "TW", "^TWII", "index_points", "price_index"),
@@ -147,6 +173,12 @@ class Observation:
     ingested_at: Optional[datetime] = None
 
 
+def _require_aware_dt(dt: Optional[datetime], name: str) -> datetime:
+    if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    return dt
+
+
 def normalize_observations(observations: Iterable[Observation]) -> dict[str, Observation]:
     """Validate expected quote directions/units and derive Treasury 10Y-2Y spread."""
     result = {}
@@ -159,18 +191,77 @@ def normalize_observations(observations: Iterable[Observation]) -> dict[str, Obs
             if o.value is not None and not lo <= o.value <= hi:
                 raise ValueError(f"{sid} must quote local currency per USD and be positive")
             o.unit = d.unit
-        elif sid in ("UST_2Y", "UST_10Y"):
+        elif sid in ("UST_2Y", "UST_10Y", "EFFR"):
             o.unit = "percent_per_annum"
     result.update(by_id)
     if "UST_2Y" in by_id and "UST_10Y" in by_id:
         short, long = by_id["UST_2Y"], by_id["UST_10Y"]
         if short.value is not None and long.value is not None:
-            available = max((x for x in (short.available_at, long.available_at) if x), default=None)
-            published = max((x for x in (short.published_at, long.published_at) if x), default=None)
-            result["UST_10Y_2Y"] = Observation("UST_10Y_2Y", min(short.observation_date, long.observation_date),
-                long.value-short.value, "derived:FRED", "percentage_points", published, available,
-                revision=f"{short.revision}+{long.revision}", raw_value=long.value-short.value,
-                metadata={"formula": "DGS10 - DGS2"})
+            if short.observation_date != long.observation_date:
+                raise ValueError(
+                    f"UST_10Y_2Y legs must have identical observation_date: "
+                    f"{short.observation_date} != {long.observation_date}"
+                )
+            if (short.available_at is None) != (long.available_at is None):
+                raise ValueError("UST_10Y_2Y legs must both provide timezone-aware available_at")
+            if (short.published_at is None) != (long.published_at is None):
+                raise ValueError("UST_10Y_2Y legs must both provide timezone-aware published_at")
+            available = (
+                max(_require_aware_dt(short.available_at, "UST_2Y.available_at"),
+                    _require_aware_dt(long.available_at, "UST_10Y.available_at"))
+                if short.available_at is not None else None
+            )
+            published = (
+                max(_require_aware_dt(short.published_at, "UST_2Y.published_at"),
+                    _require_aware_dt(long.published_at, "UST_10Y.published_at"))
+                if short.published_at is not None else None
+            )
+            result["UST_10Y_2Y"] = Observation(
+                "UST_10Y_2Y", short.observation_date,
+                long.value - short.value, "derived:FRED", "percentage_points", published, available,
+                revision=f"{short.revision}+{long.revision}", raw_value=long.value - short.value,
+                metadata={"formula": "DGS10 - DGS2"},
+            )
+    hyg = by_id.get("OHLCV:HYG:adj_close") or by_id.get("HYG")
+    ief = by_id.get("OHLCV:IEF:adj_close") or by_id.get("IEF")
+    if hyg is not None and ief is not None and hyg.value is not None and ief.value is not None:
+        if hyg.observation_date != ief.observation_date:
+            raise ValueError(
+                f"HYG_IEF_PRICE_RATIO legs must have identical observation_date: "
+                f"{hyg.observation_date} != {ief.observation_date}"
+            )
+        h_pub = _require_aware_dt(hyg.published_at, "HYG.published_at")
+        i_pub = _require_aware_dt(ief.published_at, "IEF.published_at")
+        h_avail = _require_aware_dt(hyg.available_at, "HYG.available_at")
+        i_avail = _require_aware_dt(ief.available_at, "IEF.available_at")
+        h_meta = hyg.metadata or {}
+        i_meta = ief.metadata or {}
+        if "adj_close" not in h_meta or h_meta["adj_close"] is None or "adj_close" not in i_meta or i_meta["adj_close"] is None:
+            raise ValueError("HYG_IEF_PRICE_RATIO requires adj_close in metadata on both legs")
+        hyg_adj = float(h_meta["adj_close"])
+        ief_adj = float(i_meta["adj_close"])
+        if not (np.isfinite(hyg_adj) and np.isfinite(ief_adj)) or ief_adj <= 0:
+            raise ValueError("HYG_IEF_PRICE_RATIO requires finite positive adj_close on both legs")
+        ratio = hyg_adj / ief_adj
+        available = max(h_avail, i_avail)
+        published = max(h_pub, i_pub)
+        result["HYG_IEF_PRICE_RATIO"] = Observation(
+            "HYG_IEF_PRICE_RATIO",
+            hyg.observation_date,
+            ratio,
+            "derived:Yahoo Finance",
+            "price_ratio",
+            published,
+            available,
+            revision=f"{hyg.revision}+{ief.revision}",
+            raw_value=ratio,
+            metadata={
+                "formula": "HYG_adj / IEF_adj",
+                "proxy_type": "total_return_price_ratio_not_oas_bps",
+                "hyg_adj": hyg_adj,
+                "ief_adj": ief_adj,
+            },
+        )
     return result
 
 
@@ -312,12 +403,13 @@ def get_ticker_industry_series(ticker: str) -> str:
 class LiveSourceProvider:
     """Fetches data from public endpoints; supports injection in tests and offline runs."""
     FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+    FRED_SERIES = ("UST_2Y", "UST_10Y", "USD_TWD", "USD_JPY", "EFFR", "BROAD_USD")
 
     def __init__(self, timeout=30):
         self.timeout = timeout
 
     def __call__(self, series_id: str, start: date, end: date) -> list[Observation]:
-        if series_id in ("UST_2Y", "UST_10Y", "USD_TWD", "USD_JPY"):
+        if series_id in self.FRED_SERIES:
             return self._fetch_fred(series_id, start, end)
         if series_id == "UST_10Y_2Y":
             a, b = self._fetch_fred("UST_2Y", start, end), self._fetch_fred("UST_10Y", start, end)
@@ -329,6 +421,8 @@ class LiveSourceProvider:
                     max(x.published_at,y.published_at),max(x.available_at,y.available_at),
                     f"{x.revision}+{y.revision}",y.value-x.value,metadata={"formula":"DGS10-DGS2"}))
             return out
+        if series_id == "HYG_IEF_PRICE_RATIO":
+            return self._fetch_hyg_ief_ratio(start, end)
         if series_id == "OHLCV" or series_id.startswith("OHLCV:"):
             ticker=series_id.split(":",2)[1] if ":" in series_id else ""
             if not ticker:
@@ -371,6 +465,16 @@ class LiveSourceProvider:
                     availability_day += timedelta(days=1)
                 available = datetime.combine(availability_day, dtime(8), ZoneInfo("America/New_York"))
                 availability_rule = "estimated H.10 weekly release; following federal business day 08:00 ET"
+            elif series_id in ("EFFR", "BROAD_USD"):
+                from pandas.tseries.holiday import USFederalHolidayCalendar
+                calendar = USFederalHolidayCalendar()
+                holidays = {d.date() for d in calendar.holidays(start=day, end=day + timedelta(days=20))}
+                pub = datetime.combine(day, dtime(16, 30), ZoneInfo("America/New_York"))
+                availability_day = day + timedelta(days=1)
+                while availability_day.weekday() >= 5 or availability_day in holidays:
+                    availability_day += timedelta(days=1)
+                available = datetime.combine(availability_day, dtime(8, 0), ZoneInfo("America/New_York"))
+                availability_rule = "FRED release; next federal business day 08:00 ET"
             else:
                 pub=datetime.combine(day,dtime(16,30),ZoneInfo("America/New_York"))
                 from core.market_calendar import MarketCalendar
@@ -458,7 +562,7 @@ class LiveSourceProvider:
                         out.append(Observation(
                             sid, day, value, "Yahoo Finance chart API", unit, pub, pub + timedelta(minutes=30),
                             revision=f"yahoo-{revision}", raw_value=value,
-                            metadata={"ticker": ticker, "field": field_name, "adjusted": field_name == "Adj Close", "vintage_verified": True}
+                            metadata={"ticker": ticker, "field": field_name, "adjusted": field_name == "Adj Close", "vintage_verified": False}
                         ))
                 continue
             close = row.get("Close")
@@ -466,11 +570,54 @@ class LiveSourceProvider:
                 continue
             pub = close_at
             value = float(close)
+            adj_val = row.get("Adj Close")
+            meta = {"source_code": ticker, "normalization": definition.normalization if definition else "", "vintage_verified": False}
+            if adj_val is not None and pd.notna(adj_val):
+                meta["adj_close"] = float(adj_val)
             revision = hashlib.sha256(f"{series_id}:{day}:{value}".encode()).hexdigest()[:16]
             out.append(Observation(
                 series_id, day, value, "Yahoo Finance chart API", unit, pub, pub + timedelta(minutes=30),
                 revision=f"yahoo-{revision}", raw_value=value, quality="estimated_availability",
-                metadata={"source_code": ticker, "normalization": definition.normalization if definition else "", "vintage_verified": True}
+                metadata=meta,
+            ))
+        return out
+
+    def _fetch_hyg_ief_ratio(self, start: date, end: date) -> list[Observation]:
+        hyg_rows = self._fetch_yahoo("HYG", "HYG", start, end)
+        ief_rows = self._fetch_yahoo("IEF", "IEF", start, end)
+        hyg_by_day = {o.observation_date: o for o in hyg_rows}
+        ief_by_day = {o.observation_date: o for o in ief_rows}
+        out: list[Observation] = []
+        for day in sorted(hyg_by_day.keys() & ief_by_day.keys()):
+            h, i = hyg_by_day[day], ief_by_day[day]
+            if "adj_close" not in (h.metadata or {}) or "adj_close" not in (i.metadata or {}):
+                continue
+            if h.published_at is None or i.published_at is None or h.available_at is None or i.available_at is None:
+                continue
+            hyg_adj = float(h.metadata["adj_close"])
+            ief_adj = float(i.metadata["adj_close"])
+            if not (np.isfinite(hyg_adj) and np.isfinite(ief_adj)) or ief_adj <= 0:
+                continue
+            ratio = hyg_adj / ief_adj
+            pub = max(h.published_at, i.published_at)
+            avail = max(h.available_at, i.available_at)
+            out.append(Observation(
+                "HYG_IEF_PRICE_RATIO",
+                day,
+                ratio,
+                "derived:Yahoo Finance",
+                "price_ratio",
+                pub,
+                avail,
+                revision=f"{h.revision}+{i.revision}",
+                raw_value=ratio,
+                quality="estimated_availability",
+                metadata={
+                    "formula": "HYG_adj / IEF_adj",
+                    "proxy_type": "total_return_price_ratio_not_oas_bps",
+                    "hyg_adj": hyg_adj,
+                    "ief_adj": ief_adj,
+                },
             ))
         return out
 
@@ -643,9 +790,12 @@ class CovariateBuilder:
         parsed = [date.fromisoformat(str(value)[:10]) for value in days]
         return sum(observation_date < session <= target_date for session in parsed)
 
-    def build_market_features(self, tickers, as_of, lookback=128, profile="auto", series_ids=None, persist_snapshot=True):
-        if not isinstance(as_of, datetime) or as_of.tzinfo is None:
+    def build_market_features(self, tickers, as_of, lookback=128, profile="auto", series_ids=None, persist_snapshot=True, pit_mode: str = "replay", allow_live_fetch: bool = True):
+        if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
             raise ValueError("as_of must be timezone-aware")
+        if pit_mode not in ("replay", "live_pit"):
+            raise ValueError(f"invalid pit_mode: {pit_mode!r}; expected 'replay' or 'live_pit'")
+        can_live_fetch = bool(allow_live_fetch) and (pit_mode != "live_pit")
         output = {}
         for ticker in tickers:
             market = _market(ticker)
@@ -683,33 +833,43 @@ class CovariateBuilder:
             for j, sid in enumerate(ids):
                 actual_sid = sid
                 try:
-                    observations = self.store.get_observations(actual_sid, include_revisions=True)
-                    if not observations and sid.startswith("OHLCV:"):
+                    if pit_mode == "live_pit":
+                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode="live_pit")
+                    else:
+                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode="replay")
+                    if can_live_fetch and not observations and sid.startswith("OHLCV:"):
                         self.store.upsert_observations(self.provider(f"OHLCV:{ticker}", fetch_start, max(dates)))
-                        observations = self.store.get_observations(actual_sid, as_of=as_of)
-                    if not observations and sid.startswith("TW_INSTITUTIONAL:"):
+                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode=pit_mode)
+                    if can_live_fetch and not observations and sid.startswith("TW_INSTITUTIONAL:"):
                         try:
                             inst_rows = self.provider(sid, fetch_start, max(dates))
                             if inst_rows:
                                 self.store.upsert_observations(inst_rows)
-                                observations = self.store.get_observations(actual_sid, include_revisions=True)
+                                observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode=pit_mode)
                         except Exception as e:
                             logger.debug(f"TW_INSTITUTIONAL fetch omitted: {e}")
-                    if not observations and sid in COVARIATE_REGISTRY and COVARIATE_REGISTRY[sid].status in ("verified", "partial"):
+                    if can_live_fetch and not observations and sid in COVARIATE_REGISTRY and COVARIATE_REGISTRY[sid].status in ("verified", "partial"):
                         observations = self.provider(sid, fetch_start, max(dates))
                         self.store.upsert_observations(observations)
-                        observations = self.store.get_observations(actual_sid, include_revisions=True)
+                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode=pit_mode)
                     observations = sorted(observations, key=lambda o: (o.observation_date, o.available_at or datetime.min.replace(tzinfo=timezone.utc), o.ingested_at or datetime.min.replace(tzinfo=timezone.utc), o.revision))
                     selected_by_day = {}
                     row_status = {}
                     for i, day in enumerate(dates):
                         cutoff = row_cutoffs[i]
-                        eligible = [o for o in observations if o.observation_date <= day and o.value is not None
-                                    and o.published_at is not None and o.published_at <= cutoff
-                                    and o.available_at is not None and o.available_at <= cutoff
-                                    and (o.source not in {"FRED", "derived:FRED", "Yahoo Finance chart API"}
-                                         or o.metadata.get("vintage_verified") is True
-                                         or (o.ingested_at is not None and o.ingested_at <= cutoff))]
+                        if pit_mode == "live_pit":
+                            # Strict live PIT mode never bypasses ingested_at, even when vintage_verified=True.
+                            eligible = [o for o in observations if o.observation_date <= day and o.value is not None
+                                        and o.published_at is not None and o.published_at <= cutoff
+                                        and o.available_at is not None and o.available_at <= cutoff
+                                        and o.ingested_at is not None and o.ingested_at <= cutoff]
+                        else:
+                            eligible = [o for o in observations if o.observation_date <= day and o.value is not None
+                                        and o.published_at is not None and o.published_at <= cutoff
+                                        and o.available_at is not None and o.available_at <= cutoff
+                                        and (o.source not in {"FRED", "derived:FRED", "Yahoo Finance chart API", "derived:Yahoo Finance chart API", "TWSE T86"}
+                                             or o.metadata.get("vintage_verified") is True
+                                             or (o.ingested_at is not None and o.ingested_at <= cutoff))]
                         match = max(eligible, key=lambda o: (o.observation_date, o.available_at, o.ingested_at or datetime.min.replace(tzinfo=timezone.utc), o.revision), default=None)
                         if match:
                             age = self._source_age(sid, match.observation_date, day)
@@ -766,6 +926,7 @@ class CovariateBuilder:
                 "market": market,
                 "profile_id": profile_id,
                 "as_of": as_of.isoformat(),
+                "pit_mode": pit_mode,
                 "snapshot_id": snapshot_id,
                 "source_lineage": details,
                 "missing_required": missing,
@@ -789,6 +950,6 @@ class CovariateBuilder:
         return output
 
 
-def build_market_features(tickers, as_of, lookback=128, profile="auto", *, store=None, provider=None, session_provider=None, series_ids=None):
+def build_market_features(tickers, as_of, lookback=128, profile="auto", *, store=None, provider=None, session_provider=None, series_ids=None, pit_mode: str = "replay", allow_live_fetch: bool = True):
     """Return per-ticker, past-only matrices ready for forecast_batch past_covariates."""
-    return CovariateBuilder(store,provider,session_provider).build_market_features(tickers,as_of,lookback,profile,series_ids)
+    return CovariateBuilder(store,provider,session_provider).build_market_features(tickers,as_of,lookback,profile,series_ids,pit_mode=pit_mode,allow_live_fetch=allow_live_fetch)
