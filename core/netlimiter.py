@@ -236,12 +236,11 @@ def verify_paper_read_access(
 ) -> bool:
     """
     Strictly fail-closed authentication for private paper accounts and backtest proof endpoints.
-    Always requires a valid WATCHLIST_API_KEY regardless of DEPLOYMENT_MODE or
-    ALLOW_ANONYMOUS_LOCAL_WRITES.
+    Always requires either a valid WATCHLIST_API_KEY or a valid Passkey-issued
+    HMAC-signed `sq_admin_session` cookie (ignoring DEPLOYMENT_MODE and
+    ALLOW_ANONYMOUS_LOCAL_WRITES).
     """
     expected_key = os.getenv("WATCHLIST_API_KEY") or config.security.WATCHLIST_API_KEY
-    token = _extract_api_token(request, x_api_key=x_api_key, authorization=authorization)
-
     if not expected_key or not expected_key.strip():
         logger.warning("🚨 [Fail-Closed] 私有模擬盤/回測查詢遭拒絕：伺服器未設定 WATCHLIST_API_KEY")
         raise HTTPException(
@@ -249,13 +248,20 @@ def verify_paper_read_access(
             detail="Unauthorized: WATCHLIST_API_KEY is required and not configured on server",
         )
 
-    if not token or not secrets.compare_digest(token, expected_key.strip()):
-        raise HTTPException(
-            status_code=401,
-            detail="Unauthorized: Missing or invalid API key for private paper/backtest access",
-        )
+    token = _extract_api_token(request, x_api_key=x_api_key, authorization=authorization)
+    if token and secrets.compare_digest(token, expected_key.strip()):
+        return True
 
-    return True
+    if request is not None:
+        from core.passkey import ADMIN_SESSION_COOKIE_NAME, verify_admin_session_token
+        session_cookie = request.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+        if verify_admin_session_token(session_cookie):
+            return True
+
+    raise HTTPException(
+        status_code=401,
+        detail="Unauthorized: Missing or invalid API key or Passkey session",
+    )
 
 
 def verify_profile_read_access(

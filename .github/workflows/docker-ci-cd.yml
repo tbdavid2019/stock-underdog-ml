@@ -71,7 +71,8 @@ jobs:
             test/test_backtest_paper_ui.py \
             test/test_decision_security.py \
             test/test_watchlist_api.py \
-            test/test_risk_and_canary_api.py
+            test/test_risk_and_canary_api.py \
+            test/test_passkey_auth.py
 
   # ============================================================================
   # 2. 多架構 Docker 構建與發布 (Multi-Arch: linux/amd64, linux/arm64)

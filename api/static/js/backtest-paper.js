@@ -156,6 +156,7 @@ async function readOnlyGetJson(url, { apiKey = null, signal = null, timeoutMs = 
 
         const response = await fetch(url, {
             method: 'GET',
+            credentials: 'same-origin',
             headers: buildReadOnlyHeaders(apiKey),
             signal: controller.signal,
         });

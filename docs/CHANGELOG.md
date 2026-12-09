@@ -44,6 +44,10 @@
   - 修復 `test_mops_integration.py` 因硬編碼 `available_at` 隨日期推移逾期的測試條件，與 `test_public_ticker_seo.py` 在空庫環境下對 `market_universe` 的隔離夾具。
   - 於 `.github/workflows/docker-ci-cd.yml` 納入全套 22 個 PIT／回測／模擬盤／API／UI `pytest` 檢查，並於 `requirements.txt` 明示 `scipy>=1.11.0`；新增純映像版 `docker-compose.prod.yml`（移除程式碼目錄 bind-mount 並保留持久化資料夾與 Watchtower label），使 Watchtower 更新映像後可直接切換新版容器程式碼。
   - 更新 `AGENTS.md` 明定每次 `git push` 後須主動驗證 GitHub Actions CI 結果為綠燈。
+- **WebAuthn / Passkey 生物辨識管理員登入與清單閱讀最佳化 (`core/passkey.py`, `core/netlimiter.py`, `api/routes/auth.py`, `api/static/js/passkey-auth.js`, `api/templates/partials/tab_backtest_paper.html`, `api/static/js/app.js`, `api/main.py`)**：
+  - 新增標準 FIDO2 / WebAuthn Passkey（支援 Touch ID / Face ID / Windows Hello 與 `ES256`/`EdDSA`/`RS256`）註冊與登入端點（`/api/v1/auth/passkey/status|register/*|login/*|logout|credentials/*`），公鑰持久化於 DuckDB `admin_passkeys`、驗證 `rpId`／`origin`／單次挑戰防重放／`sign_count` 單調遞增，並簽發 `HttpOnly` HMAC 簽章 Session Cookie（`sq_admin_session`）。
+  - 初次僅需使用 `WATCHLIST_API_KEY` 綁定一次裝置 Passkey，往後開啟分頁即可直接點選「使用 Passkey 登入」免記憶隨機金鑰，同時不影響既有 `X-API-Key` 與 `/api/v1/paper/*` 唯讀邊界。
+  - 回測紀錄表格新增繁中／英文可讀類型與精簡報告分級標籤（保留完整技術標示於懸浮提示與誠實揭露橫幅），避免長英文枚舉擠出右側 `Alpha` / `Sharpe` 欄位。
 
 ---
 

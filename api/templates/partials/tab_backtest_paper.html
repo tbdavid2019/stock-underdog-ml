@@ -37,11 +37,123 @@
         </div>
     </section>
 
-    <!-- 2. Optional Session-Only API Key Input Bar -->
-    <section class="p-4 rounded-2xl border transition-colors"
+    <!-- 2. Unified Passkey + One-Time Admin Key Auth Card (Strict button-only, Passkey-first) -->
+    <section class="p-4 rounded-2xl border transition-colors space-y-3"
              :class="isDark ? 'bg-[#0D0E11] border-[#262626]' : 'bg-[#FFF9E8] border-[#DDC58B] shadow-sm'"
-             aria-label="API 授權設定">
-        <div class="flex flex-col md:flex-row md:items-end gap-3">
+             aria-label="管理員 Passkey 與 API 授權設定">
+        <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div class="space-y-0.5">
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="material-symbols-outlined text-[18px] text-amber-500" aria-hidden="true">passkey</span>
+                    <span class="text-sm font-black" :class="isDark ? 'text-white' : 'text-[#2B251A]'">
+                        管理員快速登入（支援 Passkey / Touch ID）
+                    </span>
+                    <span v-if="passkeyAuthMethod === 'passkey'"
+                          class="px-2 py-0.5 rounded-full text-xs font-black border"
+                          :class="isDark ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' : 'bg-emerald-50 text-[#065F46] border-emerald-600/40'">
+                        {{ t('btp.passkey_active', '已透過 Passkey 登入') }}
+                    </span>
+                    <span v-else-if="btpApiKey"
+                          class="px-2 py-0.5 rounded-full text-xs font-mono font-bold border"
+                          :class="isDark ? 'bg-amber-500/15 text-amber-300 border-amber-500/40' : 'bg-[#FFB010]/25 text-[#2B251A] border-[#9A3412]'">
+                        {{ t('btp.api_key_active', '已設定金鑰 (sessionStorage)') }}
+                    </span>
+                    <span v-else
+                          class="px-2 py-0.5 rounded-full text-xs font-mono border"
+                          :class="isDark ? 'bg-[#16181D] text-slate-400 border-[#262626]' : 'bg-[#FFFDF7] text-[#5C5038] border-[#DDC58B]'">
+                        {{ t('btp.api_key_guest', '訪客模式 (僅公開模擬帳戶)') }}
+                    </span>
+                </div>
+                <p class="text-xs opacity-80" :class="isDark ? 'text-slate-400' : 'text-[#5C5038]'">
+                    第一次用管理員金鑰解鎖並點「綁定此裝置 Passkey」，以後只需按「使用 Passkey 登入」免記密碼。
+                </p>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button v-if="passkeySupported && passkeyHasDevices && !passkeyAuthenticated"
+                        type="button"
+                        @click="handlePasskeyLogin()"
+                        :disabled="passkeyBusy"
+                        class="min-h-[40px] px-4 py-2 rounded-xl text-sm font-black bg-[#FFB010] hover:bg-[#F2A600] text-[#2B251A] border border-[#2B251A] transition-colors cursor-pointer flex items-center space-x-1.5 disabled:opacity-50">
+                    <span class="material-symbols-outlined text-[18px]" aria-hidden="true">fingerprint</span>
+                    <span>{{ t('btp.passkey_login_btn', '使用 Passkey 登入 (Touch ID / Face ID)') }}</span>
+                </button>
+
+                <button v-if="passkeyAuthenticated && passkeyAuthMethod === 'passkey'"
+                        type="button"
+                        @click="handlePasskeyLogout()"
+                        :disabled="passkeyBusy"
+                        class="min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer"
+                        :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-300 hover:bg-[#262626]' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A] hover:bg-[#FFF0CC]'">
+                    {{ t('btp.passkey_logout', '登出 Passkey') }}
+                </button>
+
+                <button type="button"
+                        @click="showApiKeyFallback = !showApiKeyFallback"
+                        class="min-h-[40px] px-3 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer flex items-center space-x-1"
+                        :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-300 hover:bg-[#262626]' : 'bg-[#FFFDF7] border-[#6B5B38] text-[#2B251A] hover:bg-[#FFF0CC]'">
+                    <span class="material-symbols-outlined text-[16px]" aria-hidden="true">vpn_key</span>
+                    <span>{{ showApiKeyFallback ? '隱藏金鑰欄' : t('btp.passkey_toggle_key', '輸入／切換管理員 API Key（初次綁定 Passkey 用一次即可）') }}</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- Passkey Feedback Banner -->
+        <div v-if="passkeyStatusMsg"
+             class="px-3.5 py-2 rounded-xl border text-xs font-bold"
+             :class="isDark ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300' : 'bg-emerald-50 border-emerald-600/40 text-[#065F46]'">
+            {{ passkeyStatusMsg }}
+        </div>
+        <div v-if="passkeyErrorMsg"
+             class="px-3.5 py-2 rounded-xl border text-xs font-bold"
+             :class="isDark ? 'bg-rose-500/10 border-rose-500/40 text-rose-300' : 'bg-rose-50 border-rose-400 text-[#991B1B]'">
+            {{ passkeyErrorMsg }}
+        </div>
+
+        <!-- Authenticated: Bind Passkey Device & Manage Registered Devices -->
+        <div v-if="passkeyAuthenticated && passkeySupported"
+             class="pt-3 border-t flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+             :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
+            <div class="flex flex-col sm:flex-row sm:items-center gap-2 flex-1">
+                <label for="btp-passkey-label" class="sr-only">Passkey 裝置名稱</label>
+                <input id="btp-passkey-label"
+                       type="text"
+                       v-model="passkeyLabelInput"
+                       maxlength="64"
+                       :placeholder="t('btp.passkey_label_placeholder', '裝置名稱 (例：MacBook Touch ID)')"
+                       class="px-3 py-1.5 rounded-xl border text-xs font-bold outline-none sm:w-56"
+                       :class="isDark ? 'bg-[#16181D] border-[#374151] text-white' : 'bg-[#FFFEFA] border-[#6B5B38] text-[#2B251A]'" />
+                <button type="button"
+                        @click="handleRegisterPasskey()"
+                        :disabled="passkeyBusy"
+                        class="px-3.5 py-1.5 rounded-xl text-xs font-black bg-[#FFB010] hover:bg-[#F2A600] text-[#2B251A] border border-[#2B251A] transition-colors cursor-pointer flex items-center space-x-1.5 self-start sm:self-auto disabled:opacity-50">
+                    <span class="material-symbols-outlined text-[16px]" aria-hidden="true">add_circle</span>
+                    <span>{{ t('btp.passkey_register_btn', '綁定此裝置 Passkey (免密碼登入)') }}</span>
+                </button>
+            </div>
+
+            <div v-if="passkeyDevices.length > 0" class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="font-bold opacity-75" :class="isDark ? 'text-slate-300' : 'text-[#5C5038]'">
+                    {{ t('btp.passkey_devices', '已綁定 Passkey 裝置') }}:
+                </span>
+                <span v-for="dev in passkeyDevices" :key="dev.credential_id"
+                      class="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg border font-bold"
+                      :class="isDark ? 'bg-[#16181D] border-[#374151] text-slate-200' : 'bg-[#FFFDF7] border-[#DDC58B] text-[#2B251A]'">
+                    <span>{{ dev.label }}</span>
+                    <button type="button"
+                            @click="handleDeletePasskey(dev.credential_id)"
+                            :disabled="passkeyBusy"
+                            class="text-rose-500 hover:underline font-bold cursor-pointer ml-1">
+                        × {{ t('btp.passkey_remove', '移除') }}
+                    </button>
+                </span>
+            </div>
+        </div>
+
+        <!-- Optional One-Time Admin Key Fallback Bar -->
+        <div v-show="showApiKeyFallback"
+             class="pt-3 border-t flex flex-col md:flex-row md:items-end gap-3"
+             :class="isDark ? 'border-[#262626]' : 'border-[#E6D2A3]'">
             <div class="flex-1">
                 <div class="flex items-center justify-between gap-2 mb-1">
                     <label for="btp-api-key-input" class="text-xs font-bold flex items-center space-x-1.5"
@@ -49,10 +161,6 @@
                         <span class="material-symbols-outlined text-[16px] text-amber-500" aria-hidden="true">vpn_key</span>
                         <span>{{ t('btp.api_key_label', '私有端點授權金鑰 (X-API-Key，選填・僅暫存於瀏覽器 sessionStorage)') }}</span>
                     </label>
-                    <span class="text-xs font-mono"
-                          :class="btpApiKey ? (isDark ? 'text-emerald-400' : 'text-[#065F46]') : (isDark ? 'text-slate-400' : 'text-[#5C5038]')">
-                        {{ btpApiKey ? t('btp.api_key_active', '已設定金鑰 (sessionStorage)') : t('btp.api_key_guest', '訪客模式 (僅公開模擬帳戶)') }}
-                    </span>
                 </div>
                 <div class="relative flex items-center">
                     <input id="btp-api-key-input"
@@ -184,7 +292,7 @@
                             class="w-full px-3.5 py-2 rounded-xl border text-sm font-mono font-bold outline-none cursor-pointer"
                             :class="isDark ? 'bg-[#16181D] border-[#374151] text-white' : 'bg-[#FFFEFA] border-[#6B5B38] text-[#2B251A]'">
                         <option v-for="run in btRuns" :key="run.run_id" :value="run.run_id">
-                            [{{ run.market }}] {{ run.strategy_name }} ({{ run.run_type }}) · {{ run.start_date || '—' }} ~ {{ run.end_date || '—' }} · {{ run.report_tier }} [{{ run.run_id }}]
+                            [{{ run.market }}] {{ run.strategy_name }} ({{ formatBtRunType(run.run_type) }}) · {{ run.start_date || '—' }} ~ {{ run.end_date || '—' }} · {{ formatBtReportTier(run.report_tier) }} [{{ run.run_id }}]
                         </option>
                     </select>
                 </div>
@@ -237,15 +345,16 @@
                                 : (isDark ? 'hover:bg-[#16181D] text-slate-300' : 'bg-[#FFFDF7] hover:bg-[#FFF0CC]/60 text-[#2B251A]')">
                             <td class="px-3 py-2 font-mono text-xs font-bold">{{ run.run_id }}</td>
                             <td class="px-3 py-2 font-bold">{{ run.strategy_name }}</td>
-                            <td class="px-3 py-2 font-mono text-xs">{{ run.run_type }}</td>
+                            <td class="px-3 py-2 text-xs font-bold">{{ formatBtRunType(run.run_type) }}</td>
                             <td class="px-3 py-2 font-mono text-xs">{{ run.market }}</td>
                             <td class="px-3 py-2 font-mono text-xs">{{ run.start_date || '—' }} ~ {{ run.end_date || '—' }}</td>
                             <td class="px-3 py-2">
                                 <span class="px-2 py-0.5 rounded-md text-xs font-bold border"
+                                      :title="run.report_tier"
                                       :class="run.report_tier === 'exploratory_survivorship_biased_replay'
                                           ? (isDark ? 'bg-amber-500/15 text-amber-300 border-amber-500/40' : 'bg-[#FFB010] text-[#2B251A] border-[#9A3412]')
                                           : (isDark ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' : 'bg-emerald-50 text-[#065F46] border-emerald-600/40')">
-                                    {{ run.report_tier }}
+                                    {{ formatBtReportTier(run.report_tier) }}
                                 </span>
                             </td>
                             <td class="px-3 py-2 text-right font-mono tabular-nums">{{ formatBtPct(run.capm_alpha_annualized, true) }}</td>

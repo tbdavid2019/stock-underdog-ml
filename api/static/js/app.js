@@ -34,6 +34,14 @@ import {
     updateBacktestPaperChartsTheme,
     destroyBacktestPaperCharts
 } from '/static/js/backtest-paper.js';
+import {
+    isWebAuthnSupported,
+    fetchPasskeyStatus,
+    registerPasskeyDevice,
+    loginWithPasskey,
+    logoutPasskeySession,
+    deletePasskeyCredential
+} from '/static/js/passkey-auth.js';
 
 const { createApp } = Vue;
 
@@ -124,6 +132,14 @@ const I18N_MESSAGES = {
         'btp.api_key_placeholder': '輸入授權 API Key 以檢視私有回測與模擬帳戶（關閉分頁即自動清除）',
         'btp.api_key_apply': '套用並查詢',
         'btp.api_key_clear': '清除',
+        'btp.passkey_login_btn': '使用 Passkey 登入 (Touch ID / Face ID)',
+        'btp.passkey_register_btn': '綁定此裝置 Passkey (免密碼登入)',
+        'btp.passkey_active': '已透過 Passkey 登入',
+        'btp.passkey_logout': '登出 Passkey',
+        'btp.passkey_toggle_key': '輸入／切換管理員 API Key（初次綁定 Passkey 用一次即可）',
+        'btp.passkey_label_placeholder': '裝置名稱 (例：MacBook Touch ID)',
+        'btp.passkey_devices': '已綁定 Passkey 裝置',
+        'btp.passkey_remove': '移除',
         'btp.backtest_section_title': '一、歷史回測統計證明與防作弊稽核',
         'btp.filter_all_markets': '全部市場 (TW / US)',
         'btp.filter_all_types': '全部類型',
@@ -316,6 +332,14 @@ const I18N_MESSAGES = {
         'btp.api_key_placeholder': 'Enter authorized API Key to view private backtests & paper accounts',
         'btp.api_key_apply': 'Apply & Load',
         'btp.api_key_clear': 'Clear',
+        'btp.passkey_login_btn': 'Sign in with Passkey (Touch ID / Face ID)',
+        'btp.passkey_register_btn': 'Bind This Device as Passkey',
+        'btp.passkey_active': 'Signed in with Passkey',
+        'btp.passkey_logout': 'Sign Out Passkey',
+        'btp.passkey_toggle_key': 'Use / Bind via Admin API Key (only needed once)',
+        'btp.passkey_label_placeholder': 'Device label (e.g. MacBook Touch ID)',
+        'btp.passkey_devices': 'Registered Passkeys',
+        'btp.passkey_remove': 'Remove',
         'btp.backtest_section_title': '1. Backtest Statistical Proof & Anti-Cheating Audit',
         'btp.filter_all_markets': 'All Markets (TW / US)',
         'btp.filter_all_types': 'All Run Types',
@@ -858,6 +882,16 @@ export const app = createApp({
             btpApiKey: getStoredBacktestPaperApiKey(),
             btpApiKeyInput: getStoredBacktestPaperApiKey(),
             btpShowApiKey: false,
+            passkeySupported: isWebAuthnSupported(),
+            passkeyAuthenticated: false,
+            passkeyAuthMethod: 'none',
+            passkeyHasDevices: false,
+            passkeyDevices: [],
+            passkeyLabelInput: 'My Mac / Phone',
+            passkeyBusy: false,
+            passkeyStatusMsg: '',
+            passkeyErrorMsg: '',
+            showApiKeyFallback: Boolean(getStoredBacktestPaperApiKey()),
             btMarketFilter: 'ALL',
             btRunTypeFilter: 'ALL',
             btRuns: [],
@@ -2442,23 +2476,132 @@ export const app = createApp({
         btFormatSha(sha, len = 12) {
             return btFormatShortSha(sha, len);
         },
+        formatBtRunType(rt) {
+            const labels = {
+                single: this.lang === 'en' ? 'Single Run' : '單次回測',
+                walk_forward: 'Walk-Forward',
+                capacity_sweep: this.lang === 'en' ? 'Capacity Sweep' : '容量壓力掃描',
+                capacity_trial: this.lang === 'en' ? 'Capacity Trial' : '容量子試算',
+                arena_compare: this.lang === 'en' ? 'Arena Compare' : '多策略同台',
+                arena_contender: this.lang === 'en' ? 'Arena Contender' : '參賽策略',
+                grid_sweep: this.lang === 'en' ? 'Grid Sweep' : '參數掃描',
+            };
+            return labels[String(rt || '')] || String(rt || '—');
+        },
+        formatBtReportTier(tier) {
+            if (tier === 'exploratory_survivorship_biased_replay') {
+                return this.lang === 'en' ? 'Exploratory (Survivors Only)' : '探索重播（僅現存股）';
+            }
+            return String(tier || '—');
+        },
+        async loadPasskeyStatus() {
+            try {
+                const st = await fetchPasskeyStatus(this.btpApiKey);
+                this.passkeyAuthenticated = Boolean(st.authenticated);
+                this.passkeyAuthMethod = st.auth_method || 'none';
+                this.passkeyHasDevices = Boolean(st.has_passkeys);
+                this.passkeyDevices = Array.isArray(st.passkeys) ? st.passkeys : [];
+                if (this.passkeyHasDevices && !this.passkeyAuthenticated && !this.btpApiKey) {
+                    this.showApiKeyFallback = false;
+                }
+            } catch (_) {
+                // Do not block UI if status check fails cleanly
+            }
+        },
+        async handlePasskeyLogin() {
+            this.passkeyBusy = true;
+            this.passkeyErrorMsg = '';
+            this.passkeyStatusMsg = '';
+            try {
+                await loginWithPasskey();
+                this.passkeyStatusMsg = this.lang === 'en'
+                    ? 'Passkey login succeeded! Loading private reports...'
+                    : 'Passkey 登入成功！正在載入回測與模擬帳戶資料...';
+                await this.loadPasskeyStatus();
+                this.refreshBacktestAndPaper();
+            } catch (err) {
+                this.passkeyErrorMsg = err.message || 'Passkey 登入失敗';
+            } finally {
+                this.passkeyBusy = false;
+            }
+        },
+        async handleRegisterPasskey() {
+            this.passkeyBusy = true;
+            this.passkeyErrorMsg = '';
+            this.passkeyStatusMsg = '';
+            try {
+                const res = await registerPasskeyDevice({
+                    apiKey: this.btpApiKey || this.btpApiKeyInput,
+                    label: this.passkeyLabelInput || 'My Passkey',
+                });
+                const credLabel = res?.credential?.label || 'Passkey';
+                this.passkeyStatusMsg = this.lang === 'en'
+                    ? `Passkey "${credLabel}" saved! You no longer need the API key on this device.`
+                    : `已綁定 Passkey「${credLabel}」！以後在此裝置直接按「使用 Passkey 登入」即可，免再記住金鑰。`;
+                // Clear API key input/storage once upgraded to Passkey session cookie
+                clearStoredBacktestPaperApiKey();
+                this.btpApiKey = '';
+                this.btpApiKeyInput = '';
+                this.showApiKeyFallback = false;
+                await this.loadPasskeyStatus();
+                this.refreshBacktestAndPaper();
+            } catch (err) {
+                this.passkeyErrorMsg = err.message || 'Passkey 綁定失敗';
+            } finally {
+                this.passkeyBusy = false;
+            }
+        },
+        async handlePasskeyLogout() {
+            this.passkeyBusy = true;
+            this.passkeyErrorMsg = '';
+            this.passkeyStatusMsg = '';
+            try {
+                await logoutPasskeySession();
+                clearStoredBacktestPaperApiKey();
+                this.btpApiKey = '';
+                this.btpApiKeyInput = '';
+                await this.loadPasskeyStatus();
+                this.refreshBacktestAndPaper();
+            } catch (err) {
+                this.passkeyErrorMsg = err.message || '登出失敗';
+            } finally {
+                this.passkeyBusy = false;
+            }
+        },
+        async handleDeletePasskey(credId) {
+            this.passkeyBusy = true;
+            this.passkeyErrorMsg = '';
+            this.passkeyStatusMsg = '';
+            try {
+                await deletePasskeyCredential(credId, this.btpApiKey);
+                await this.loadPasskeyStatus();
+            } catch (err) {
+                this.passkeyErrorMsg = err.message || '移除裝置失敗';
+            } finally {
+                this.passkeyBusy = false;
+            }
+        },
         applyBacktestPaperApiKey() {
             const clean = String(this.btpApiKeyInput || '').trim();
             setStoredBacktestPaperApiKey(clean);
             this.btpApiKey = clean;
+            this.loadPasskeyStatus();
             this.refreshBacktestAndPaper();
         },
         clearBacktestPaperApiKey() {
             clearStoredBacktestPaperApiKey();
             this.btpApiKey = '';
             this.btpApiKeyInput = '';
+            this.loadPasskeyStatus();
             this.refreshBacktestAndPaper();
         },
         loadBacktestAndPaperTab() {
+            this.loadPasskeyStatus();
             this.loadBacktestRunsList(this.btRunsOffset || 0);
             this.loadPaperPortfolioData();
         },
         refreshBacktestAndPaper() {
+            this.loadPasskeyStatus();
             this.loadBacktestRunsList(this.btRunsOffset || 0);
             this.loadPaperPortfolioData();
         },
