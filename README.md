@@ -526,6 +526,9 @@ docker compose up -d stock-ml-api
 # 3. 啟動 24H 定時排程容器 (依台北時間台股盤前 08:00 與美股盤前 20:30 自動產出買進指南)
 docker compose up -d stock-ml-cron
 
+# (正式環境 Watchtower CI/CD 模式：使用純映像部署、不以主機程式碼目錄覆蓋容器)
+docker compose -p stock-underdog-ml -f docker-compose.prod.yml up -d stock-ml-api stock-ml-cron
+
 # 4. 手動單次執行指定市場盤前指南
 docker compose run --rm stock-ml python main.py --market auto  # 依時段智慧派發台股或美股 (預設)
 docker compose run --rm stock-ml python main.py --market tw    # 🇹🇼 強制執行台股

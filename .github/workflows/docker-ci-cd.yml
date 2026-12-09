@@ -49,6 +49,29 @@ jobs:
           PYTHONPATH: .
         run: |
           python -m unittest test/test_*.py
+          pytest -q \
+            test/test_backfill_backtest_bars.py \
+            test/test_pit_macro_and_sec_signals.py \
+            test/test_duckdb.py \
+            test/test_covariates.py \
+            test/test_hot_pluggable_covariates.py \
+            test/test_forecast_verification.py \
+            test/test_forecast_performance.py \
+            test/test_trading_simulation.py \
+            test/test_turnover_optimizer.py \
+            test/test_exit_rules.py \
+            test/test_statistical_validation.py \
+            test/test_backtest_metrics.py \
+            test/test_signal_engine.py \
+            test/test_portfolio_backtest.py \
+            test/test_paper_rebalancer.py \
+            test/test_paper_trading.py \
+            test/test_portfolio_risk.py \
+            test/test_api_paper_and_backtest.py \
+            test/test_backtest_paper_ui.py \
+            test/test_decision_security.py \
+            test/test_watchlist_api.py \
+            test/test_risk_and_canary_api.py
 
   # ============================================================================
   # 2. 多架構 Docker 構建與發布 (Multi-Arch: linux/amd64, linux/arm64)

@@ -1,0 +1,39 @@
+# ==============================================================================
+# Stock Prediction & Multi-Strategy Quantitative System
+# Production Image-Only Compose (for Watchtower CI/CD auto-updates)
+# ==============================================================================
+# 與開發用 docker-compose.yml 不同，此檔案不掛載程式碼目錄 (/app/api 等)，
+# 確保 Watchtower 拉取 tbdavid2019/stock-underdog-ml:latest 新版映像後直接生效。
+x-stock-prod-service: &prod-service
+  image: tbdavid2019/stock-underdog-ml:latest
+  volumes:
+    - ./.env:/app/.env:ro
+    - ./logs:/app/logs
+    - ./cache:/app/cache
+    - ./data/cache:/app/data/cache
+    - ./data/storage:/app/data/storage
+    - ${HOME:-/home/david}/.cache/huggingface:/root/.cache/huggingface
+  environment:
+    - TZ=Asia/Taipei
+    - PYTHONUNBUFFERED=1
+    - TF_CPP_MIN_LOG_LEVEL=2
+    - API_PORT=8088
+
+services:
+  stock-ml-cron:
+    <<: *prod-service
+    container_name: stock-underdog-ml-cron
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    restart: unless-stopped
+    command: ["cron"]
+
+  stock-ml-api:
+    <<: *prod-service
+    container_name: stock-underdog-ml-api
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    restart: unless-stopped
+    ports:
+      - "8088:8088"
+    command: ["api"]

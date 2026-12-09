@@ -40,6 +40,10 @@
 - **模擬盤崩潰恢復、API 安全與前端修復 (`backtest/paper_rebalancer.py`, `scripts/run_paper_rebalance.py`, `core/netlimiter.py`, `api/routes/paper.py`, `api/templates/partials/tab_backtest_paper.html`, `api/static/js/backtest-paper.js`)**：
   - `run_paper_rebalance` 改為先完成並落盤凍結 `paper_rebalance_intents`（含 `planned_executions_sha256`、`vintage_id`、`config_sha256`、`cost_schedule_version`）才執行公司行動（先拆股、後除息）與 `PaperLedger` 扣款／下單；缺少開盤執價時 fail-closed 中止且重放嚴格驗算雜湊一致性；已提交訂單改以 `LEFT JOIN paper_fills` 避免拒單重送；手動重置 Kill-Switch 於 CLI 強制要求 `--reset-by` 與 `--reset-reason`。
   - `/api/v1/paper/*` 與 `/api/v1/backtest/*` 改採獨立 fail-closed `verify_paper_read_access`（不放行 `ALLOW_ANONYMOUS_LOCAL_WRITES`）、獨立 `paper_limiter`（`429`）、`Cache-Control: no-store`、`offset <= 100000` 上限與 `equity-curve` 分頁；前端修正 Arena 值 `arena_compare`、基準線正規化至 100、請求競爭順序鎖與 `risk_state: null`／`N/A` 安全渲染。
+- **CI/CD 與 Watchtower 映像部署修復 (`.github/workflows/docker-ci-cd.yml`, `requirements.txt`, `docker-compose.prod.yml`, `AGENTS.md`, `README.md`, `test/test_mops_integration.py`, `test/test_public_ticker_seo.py`)**：
+  - 修復 `test_mops_integration.py` 因硬編碼 `available_at` 隨日期推移逾期的測試條件，與 `test_public_ticker_seo.py` 在空庫環境下對 `market_universe` 的隔離夾具。
+  - 於 `.github/workflows/docker-ci-cd.yml` 納入全套 22 個 PIT／回測／模擬盤／API／UI `pytest` 檢查，並於 `requirements.txt` 明示 `scipy>=1.11.0`；新增純映像版 `docker-compose.prod.yml`（移除程式碼目錄 bind-mount 並保留持久化資料夾與 Watchtower label），使 Watchtower 更新映像後可直接切換新版容器程式碼。
+  - 更新 `AGENTS.md` 明定每次 `git push` 後須主動驗證 GitHub Actions CI 結果為綠燈。
 
 ---
 

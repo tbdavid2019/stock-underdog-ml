@@ -92,7 +92,9 @@ class TestMOPSIntegration(unittest.TestCase):
             self.assertEqual(rev_twse["revenue_tag"], "營收高成長")
 
             # Use today's date so get_mops_factor_map window matches regardless of wall clock
-            ev_twse["speech_date"] = datetime.date.today().isoformat()
+            today_iso = datetime.date.today().isoformat()
+            ev_twse["speech_date"] = today_iso
+            ev_twse["available_at"] = f"{today_iso}T06:48:21+08:00"
             self.assertEqual(db.save_mops_events_batch([ev_twse]), 1)
             self.assertEqual(db.save_monthly_revenue_batch([rev_twse]), 1)
 

@@ -24,6 +24,7 @@ beautifulsoup4>=4.12.0
 lxml>=5.0.0
 openpyxl>=3.1.0  # HKEX official securities-list XLSX parsing
 scikit-learn>=1.3.0
+scipy>=1.11.0
 
 # Stock Market Data
 # ==========================================

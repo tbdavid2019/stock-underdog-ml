@@ -2,8 +2,11 @@
 test/test_public_ticker_seo.py - Tests for Public Ticker SEO, Escaped SSR Dossiers, Sitemap & Robots
 """
 
-import unittest
 import re
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from api.main import app, _escape_json_ld, _render_ssr_template
 from data.duckdb_manager import DuckDBManager
@@ -12,9 +15,13 @@ from data.duckdb_manager import DuckDBManager
 class TestPublicTickerSEO(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._tmp_dir = tempfile.TemporaryDirectory()
+        cls._test_db_path = str(Path(cls._tmp_dir.name) / "test_seo.duckdb")
+        cls._db_patcher = patch("core.config.config.db.DUCKDB_PATH", cls._test_db_path)
+        cls._db_patcher.start()
         cls.client = TestClient(app)
-        # Ensure at least one test record is in tw_daily_bars or predictions
-        db = DuckDBManager()
+        # Ensure at least one test record is in tw_daily_bars, company_profiles & market_universe
+        db = DuckDBManager(db_path=cls._test_db_path)
         with db._get_connection(read_only=False) as con:
             con.execute("DELETE FROM tw_daily_bars WHERE ticker = '2330.TW' AND date = '2026-11-05'")
             con.execute("""
@@ -25,6 +32,15 @@ class TestPublicTickerSEO(unittest.TestCase):
                 INSERT OR REPLACE INTO company_profiles (ticker, raw_code, name, industry, business_summary, data_json, updated_at)
                 VALUES ('2330.TW', '2330', '台積電', '半導體', '全球晶圓代工龍頭，具備 2nm/3nm 先進製程與 CoWoS 封裝技術。', '{}', '2026-11-05')
             """)
+            con.execute("""
+                INSERT INTO market_universe (source_id, market, exchange, snapshot_date, local_symbol, normalized_symbol, name_local, market_category, listing_status, source)
+                VALUES ('twse_1101', 'TW', 'TWSE', '2026-11-05', '1101', '1101.TW', '台泥', '半導體', 'listed', 'fixture')
+            """)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._db_patcher.stop()
+        cls._tmp_dir.cleanup()
 
     def test_escape_json_ld_safety(self):
         malicious = {
@@ -134,7 +150,7 @@ class TestPublicTickerSEO(unittest.TestCase):
 
     def test_peer_deduplication_in_dossier(self):
         """測試同產業同儕若有多筆不同時間戳預測記錄時，在公開頁中完全去重 (ROW_NUMBER() = 1)"""
-        db = DuckDBManager()
+        db = DuckDBManager(db_path=self._test_db_path)
         with db._get_connection(read_only=False) as con:
             con.execute("DELETE FROM predictions WHERE ticker = '1101.TW'")
             con.execute("""
