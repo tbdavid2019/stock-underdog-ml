@@ -310,5 +310,89 @@ class TestDuckDBInitSchemaSkipsWriteLockWhenReady(unittest.TestCase):
         self.assertGreaterEqual(sig.parameters["timeout"].default, 60.0)
 
 
+class TestCovariateLockAndSpeed(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.tmp.name) / "cov_test.duckdb")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_covariate_store_retries_conflicting_lock_and_skips_write_lock_when_ready(self):
+        import duckdb
+        from data.covariate_store import CovariateStore
+
+        CovariateStore(self.db_path)
+
+        # Existing schema should skip write lock on subsequent initialization
+        with patch.object(CovariateStore, "_write_lock", side_effect=AssertionError("should not acquire write lock")):
+            store2 = CovariateStore(self.db_path)
+
+        real_connect = duckdb.connect
+        calls = 0
+
+        def flaky_connect(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise duckdb.IOException("Conflicting lock is held in PID 0")
+            return real_connect(*args, **kwargs)
+
+        with patch("data.covariate_store.duckdb.connect", side_effect=flaky_connect):
+            con = store2._connect(read_only=True, max_retries=4, retry_delay=0.01)
+            con.close()
+        self.assertEqual(calls, 3)
+
+    def test_upsert_observations_batch_idempotent_and_caches_shared_series(self):
+        from datetime import date, datetime, timezone
+        from data.covariate_store import CovariateStore
+        from data.covariates import CovariateBuilder, Observation
+
+        store = CovariateStore(self.db_path)
+        d1 = date(2026, 11, 10)
+        pub = datetime(2026, 11, 10, 21, 0, tzinfo=timezone.utc)
+        rows = [
+            Observation("SPY", d1, 590.0, "fixture", "usd", pub, pub, "r1"),
+            Observation("SPY", date(2026, 11, 11), 592.0, "fixture", "usd", pub, pub, "r1"),
+        ]
+        self.assertEqual(store.upsert_observations(rows), 2)
+        self.assertEqual(store.upsert_observations(rows), 0)
+
+        provider_calls = []
+
+        def fake_provider(sid, start, end):
+            provider_calls.append(sid)
+            return []
+
+        orig_get_obs = CovariateStore.get_observations
+        get_obs_calls = []
+
+        def spy_get_obs(self_store, sid, *args, **kwargs):
+            get_obs_calls.append(sid)
+            return orig_get_obs(self_store, sid, *args, **kwargs)
+
+        builder = CovariateBuilder(store=store, provider=fake_provider)
+        as_of = datetime(2026, 11, 12, 12, 0, tzinfo=timezone.utc)
+        with patch.object(CovariateStore, "get_observations", spy_get_obs), \
+             patch.object(CovariateStore, "save_snapshots_batch", wraps=store.save_snapshots_batch) as spy_batch:
+            res = builder.build_market_features(
+                ["AAPL", "MSFT", "NVDA", "META"],
+                as_of,
+                lookback=5,
+                profile="US",
+                series_ids=["SPY", "VIX", "UST_2Y", "OHLCV"],
+                persist_snapshot=True,
+            )
+
+        self.assertEqual(set(res.keys()), {"AAPL", "MSFT", "NVDA", "META"})
+        # Shared empty series VIX / UST_2Y must only trigger live provider once across all 4 tickers
+        self.assertEqual(provider_calls.count("VIX"), 1)
+        self.assertEqual(provider_calls.count("UST_2Y"), 1)
+        # Missing OHLCV for a ticker must only trigger OHLCV live fetch once per ticker (not 6x per OHLCV col)
+        self.assertEqual(provider_calls.count("OHLCV:AAPL"), 1)
+        # Snapshots for all 4 tickers are persisted in a single batch transaction
+        self.assertEqual(spy_batch.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

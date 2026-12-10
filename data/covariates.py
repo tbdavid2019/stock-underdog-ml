@@ -778,16 +778,22 @@ class CovariateBuilder:
             return "US"
         return None
 
-    def _source_age(self, series_id, observation_date, target_date):
+    def _source_age(self, series_id, observation_date, target_date, _days_cache=None):
         market = self._source_market(series_id)
         if not market or target_date <= observation_date:
             return max(0, (target_date - observation_date).days)
+        if _days_cache is not None and market in _days_cache:
+            parsed = _days_cache[market]
+            if parsed and parsed[0] <= observation_date and parsed[-1] >= target_date:
+                return sum(observation_date < session <= target_date for session in parsed)
         from core.market_calendar import MarketCalendar
         tz = ZoneInfo({"TW": "Asia/Taipei", "JP": "Asia/Tokyo", "US": "America/New_York"}[market])
+        span = (target_date - observation_date).days + 10
         reference = datetime.combine(target_date, dtime(23, 59), tz)
-        days = MarketCalendar.get_recent_trading_days((target_date - observation_date).days + 10,
-                                                       reference_dt=reference, market_or_ticker=market)
-        parsed = [date.fromisoformat(str(value)[:10]) for value in days]
+        days = MarketCalendar.get_recent_trading_days(span, reference_dt=reference, market_or_ticker=market)
+        parsed = sorted(date.fromisoformat(str(value)[:10]) for value in days)
+        if _days_cache is not None and (market not in _days_cache or len(parsed) > len(_days_cache[market])):
+            _days_cache[market] = parsed
         return sum(observation_date < session <= target_date for session in parsed)
 
     def build_market_features(self, tickers, as_of, lookback=128, profile="auto", series_ids=None, persist_snapshot=True, pit_mode: str = "replay", allow_live_fetch: bool = True):
@@ -796,8 +802,16 @@ class CovariateBuilder:
         if pit_mode not in ("replay", "live_pit"):
             raise ValueError(f"invalid pit_mode: {pit_mode!r}; expected 'replay' or 'live_pit'")
         can_live_fetch = bool(allow_live_fetch) and (pit_mode != "live_pit")
-        output = {}
-        for ticker in tickers:
+        ticker_list = list(tickers)
+        if not ticker_list:
+            return {}
+
+        use_shared_sessions = getattr(self.session_provider, "__func__", None) is CovariateBuilder._business_sessions
+        shared_sessions_cache: dict[str, list[date]] = {}
+        ticker_plans = []
+        all_needed_sids: list[str] = []
+
+        for ticker in ticker_list:
             market = _market(ticker)
             if profile in ("auto", "full_features"):
                 selected = market
@@ -807,9 +821,9 @@ class CovariateBuilder:
                 selected = profile
             if selected not in PROFILES:
                 raise ValueError(f"unknown profile: {selected}")
-            ids = list(series_ids) if series_ids is not None else PROFILES[selected]
+            raw_ids = list(series_ids) if series_ids is not None else PROFILES[selected]
             expanded = []
-            for item in ids:
+            for item in raw_ids:
                 if item == "OHLCV":
                     expanded.extend(f"OHLCV:{ticker}:{field}" for field in ("open", "high", "low", "close", "volume", "adj_close"))
                 elif item == "TW_INSTITUTIONAL":
@@ -818,41 +832,95 @@ class CovariateBuilder:
                     expanded.append(get_ticker_industry_series(ticker))
                 else:
                     expanded.append(item)
-            ids = expanded
-            dates = list(self.session_provider(ticker, as_of, lookback))
-            if len(dates) > lookback:
-                dates = dates[-lookback:]
+            if use_shared_sessions:
+                if market not in shared_sessions_cache:
+                    sess = list(self.session_provider(ticker, as_of, lookback))
+                    shared_sessions_cache[market] = sess[-lookback:] if len(sess) > lookback else sess
+                dates = shared_sessions_cache[market]
+            else:
+                sess = list(self.session_provider(ticker, as_of, lookback))
+                dates = sess[-lookback:] if len(sess) > lookback else sess
+            ticker_plans.append((ticker, market, selected, expanded, dates))
+            all_needed_sids.extend(expanded)
+
+        obs_cache: dict[str, list[Observation]] = {}
+        if hasattr(self.store, "get_observations_batch"):
+            obs_cache = self.store.get_observations_batch(all_needed_sids, as_of=as_of, include_revisions=True, mode=pit_mode)
+
+        def _get_cached_obs(sid: str) -> list[Observation]:
+            if sid not in obs_cache:
+                obs_cache[sid] = self.store.get_observations(sid, as_of=as_of, include_revisions=True, mode=pit_mode)
+            return obs_cache[sid]
+
+        def _refresh_obs(sids_to_reload: Iterable[str]) -> None:
+            reload_list = list(dict.fromkeys(sids_to_reload))
+            if not reload_list:
+                return
+            if hasattr(self.store, "get_observations_batch"):
+                obs_cache.update(
+                    self.store.get_observations_batch(reload_list, as_of=as_of, include_revisions=True, mode=pit_mode)
+                )
+            else:
+                for s in reload_list:
+                    obs_cache[s] = self.store.get_observations(s, as_of=as_of, include_revisions=True, mode=pit_mode)
+
+        live_attempted: set[str] = set()
+        days_cache: dict[str, list[date]] = {}
+        age_cache: dict[tuple[str | None, date, date], int] = {}
+        cutoff_cache: dict[tuple[str, date], datetime] = {}
+        output = {}
+        pending_snapshots: list[tuple[str, str, datetime, str, dict]] = []
+
+        for ticker, market, selected, ids, dates in ticker_plans:
             values = np.full((len(dates), len(ids)), np.nan, dtype=float)
             mask = np.zeros_like(values, dtype=bool)
             newness = np.zeros_like(mask)
             age_sessions = np.full_like(values, -1, dtype=np.int16)
             details = {}
             missing = []
-            row_cutoffs = [self._row_cutoff(ticker, day, as_of) for day in dates]
+            row_cutoffs = []
+            for day in dates:
+                ck = (market, day)
+                if ck not in cutoff_cache:
+                    cutoff_cache[ck] = self._row_cutoff(ticker, day, as_of)
+                row_cutoffs.append(cutoff_cache[ck])
             fetch_start = min(dates) - timedelta(days=20)
+            fetch_end = max(dates)
             for j, sid in enumerate(ids):
                 actual_sid = sid
                 try:
-                    if pit_mode == "live_pit":
-                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode="live_pit")
-                    else:
-                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode="replay")
+                    observations = _get_cached_obs(actual_sid)
                     if can_live_fetch and not observations and sid.startswith("OHLCV:"):
-                        self.store.upsert_observations(self.provider(f"OHLCV:{ticker}", fetch_start, max(dates)))
-                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode=pit_mode)
+                        ohlcv_key = f"OHLCV:{ticker}"
+                        if ohlcv_key not in live_attempted:
+                            live_attempted.add(ohlcv_key)
+                            self.store.upsert_observations(self.provider(ohlcv_key, fetch_start, fetch_end))
+                            _refresh_obs([f"{ohlcv_key}:{fld}" for fld in ("open", "high", "low", "close", "volume", "adj_close")])
+                            observations = _get_cached_obs(actual_sid)
                     if can_live_fetch and not observations and sid.startswith("TW_INSTITUTIONAL:"):
-                        try:
-                            inst_rows = self.provider(sid, fetch_start, max(dates))
-                            if inst_rows:
-                                self.store.upsert_observations(inst_rows)
-                                observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode=pit_mode)
-                        except Exception as e:
-                            logger.debug(f"TW_INSTITUTIONAL fetch omitted: {e}")
+                        if sid not in live_attempted:
+                            live_attempted.add(sid)
+                            try:
+                                inst_rows = self.provider(sid, fetch_start, fetch_end)
+                                if inst_rows:
+                                    self.store.upsert_observations(inst_rows)
+                                    _refresh_obs([actual_sid])
+                                    observations = _get_cached_obs(actual_sid)
+                            except Exception as e:
+                                logger.debug(f"TW_INSTITUTIONAL fetch omitted: {e}")
                     if can_live_fetch and not observations and sid in COVARIATE_REGISTRY and COVARIATE_REGISTRY[sid].status in ("verified", "partial"):
-                        observations = self.provider(sid, fetch_start, max(dates))
-                        self.store.upsert_observations(observations)
-                        observations = self.store.get_observations(actual_sid, as_of=as_of, include_revisions=True, mode=pit_mode)
+                        if sid not in live_attempted:
+                            live_attempted.add(sid)
+                            fetched_rows = self.provider(sid, fetch_start, fetch_end)
+                            self.store.upsert_observations(fetched_rows)
+                            _refresh_obs([actual_sid])
+                            observations = _get_cached_obs(actual_sid)
                     observations = sorted(observations, key=lambda o: (o.observation_date, o.available_at or datetime.min.replace(tzinfo=timezone.utc), o.ingested_at or datetime.min.replace(tzinfo=timezone.utc), o.revision))
+                    src_market = self._source_market(sid)
+                    if src_market and observations and src_market not in days_cache:
+                        min_obs_d = min(o.observation_date for o in observations)
+                        if min_obs_d < fetch_end:
+                            self._source_age(sid, min_obs_d, fetch_end, _days_cache=days_cache)
                     selected_by_day = {}
                     row_status = {}
                     for i, day in enumerate(dates):
@@ -872,7 +940,10 @@ class CovariateBuilder:
                                              or (o.ingested_at is not None and o.ingested_at <= cutoff))]
                         match = max(eligible, key=lambda o: (o.observation_date, o.available_at, o.ingested_at or datetime.min.replace(tzinfo=timezone.utc), o.revision), default=None)
                         if match:
-                            age = self._source_age(sid, match.observation_date, day)
+                            ak = (src_market, match.observation_date, day)
+                            if ak not in age_cache:
+                                age_cache[ak] = self._source_age(sid, match.observation_date, day, _days_cache=days_cache)
+                            age = age_cache[ak]
                             if age <= self.max_source_sessions:
                                 values[i, j] = float(match.value)
                                 mask[i, j] = True
@@ -938,15 +1009,22 @@ class CovariateBuilder:
             }
             result = FeatureMatrix(dates, ids, values, mask, newness, age_sessions, metadata, status, missing)
             if persist_snapshot:
-                self.store.save_snapshot(snapshot_id, ticker, as_of, profile_id, {
+                pending_snapshots.append((snapshot_id, ticker, as_of, profile_id, {
                     "features": ids,
                     "values": snapshot_material["values"],
                     "mask": mask.tolist(),
                     "newness": newness.tolist(),
                     "age_sessions": age_sessions.tolist(),
                     "metadata": metadata
-                })
+                }))
             output[ticker] = result
+
+        if persist_snapshot and pending_snapshots:
+            if hasattr(self.store, "save_snapshots_batch"):
+                self.store.save_snapshots_batch(pending_snapshots)
+            else:
+                for snap in pending_snapshots:
+                    self.store.save_snapshot(*snap)
         return output
 
 

@@ -6,6 +6,17 @@
 
 ---
 
+## 2026-12-10 (v2.7.3 — 協變量資料庫跨容器鎖重試與批次組裝效能修復)
+
+### 修正項目
+- **協變量倉儲鎖重試與批次 SQL (`data/covariate_store.py`)**：
+  - `CovariateStore._connect()` 新增跨容器／跨進程 DuckDB 鎖衝突與配置衝突指數退避重試（預設 `max_retries=8`、單步上限 `3s`），唯讀連線設定 `PRAGMA memory_limit='512MB'`，並於 `_init_schema()` 先以唯讀檢查跳過既有資料庫之寫入鎖爭搶。
+  - `upsert_observations()` 改為單一交易內 `executemany("INSERT OR IGNORE ...")` 批次寫入取代逐列 `SELECT + INSERT`；新增 `get_observations_batch()` 與 `save_snapshots_batch()` 支援批次讀寫。
+- **協變量特徵建構記憶體與行事曆快取 (`data/covariates.py`)**：
+  - `CovariateBuilder.build_market_features()` 改以批次預載 `get_observations_batch()`、同次呼叫內共線性快取共享總經／產業序列與交易日曆查詢（`_source_age` 與預設 `_business_sessions`），並避免缺失 `OHLCV` 欄位重複觸發 6 次外部下載與避免 509 檔標的逐一開鎖寫入 `feature_snapshots`，大幅降低美股／台股大量標的執行 `build_market_features` 的耗時與鎖衝突率。
+
+---
+
 ## 2026-12-10 (v2.7.2 — 系統穩定性修復：API 記憶體暴漲根治、Sitemap 權證過濾、排程卡死與 DuckDB 鎖衝突修正)
 
 ### 修正項目
