@@ -6,6 +6,25 @@
 
 ---
 
+## 2026-12-10 (v2.7.2 — 系統穩定性修復：API 記憶體暴漲根治、Sitemap 權證過濾、排程卡死與 DuckDB 鎖衝突修正)
+
+### 修正項目
+- **API 查詢記憶體暴漲與冷啟動載入優化 (`data/forecast_store.py`, `api/routes/performance.py`, `api/routes/predictions.py`, `core/__init__.py`)**：
+  - `ForecastStore.query_records()` 新增 SQL 條件下推（`ticker`、`market`、`horizon`、`min_target_date`、`settled_only`）與 `fetchmany(4096)` 串流讀取，避免單一查詢一次將十餘萬筆 `forecast_records` 完整載入與反序列化至記憶體（實測原單次呼叫即佔用逾 1.2 GB RSS 且釋放不易）。
+  - `/api/v1/performance/stocks`、`models`、`tickers/{ticker}` 與 `/api/v1/models/health` 改為依查詢視窗與市場/標的下推過濾，並新增基於資料庫檔案簽章之 60 秒有界回應快取與並發信號量護欄（不影響既有 `TestClient` mock 行為）；`/api/v1/predictions/history/{ticker}` 改僅查詢目標標的與 `horizon=1`。
+  - API 唯讀連線一律設定 `PRAGMA memory_limit='512MB'`；`core/__init__.py` 改為延遲載入 `DeviceManager`，使 API 與輕量資料同步腳本不再於啟動時急切載入 PyTorch。
+- **Sitemap 權證過濾與個股頁關聯查詢優化 (`api/main.py`)**：
+  - `/sitemap.xml` 排除台股 6 碼以上權證／牛熊證與 `DERIVATIVE WARRANTS` / `CALLABLE BULL/BEAR CONTRACTS` 等衍生性商品，避免將上萬檔權證暴露給搜尋與爬蟲引擎。
+  - `/s/{ticker}` 改為先自 `market_universe` 最新快照取出最多 6 檔現股/ETF 同業標的再補查最新預測價格，消除對 `predictions` × `market_universe` 的全表掃描；直接造訪權證代號頁面則回傳 `X-Robots-Tag: noindex, nofollow`。
+- **基本面排程卡死與跨容器 DuckDB 鎖衝突修正 (`data/fundamentals.py`, `data/duckdb_manager.py`, `core/duckdb_lock.py`)**：
+  - `FundamentalProvider.get_fundamentals_batch()` 改將所有 DuckDB L2 讀取與 `save_company_fundamentals_batch()` 批次寫入集中回呼叫主執行緒，工作執行緒不再於同進程內混開唯讀／讀寫連線；同時加入總批次超時護欄（`batch_timeout=120.0s`）與無阻塞 executor 關閉機制，防止 Yahoo Finance 限流／卡死連線拖垮整個早盤排程。
+  - `DuckDBManager._init_schema()` 先執行唯讀快速結構檢查，既有資料庫於啟動時無需再搶寫入鎖或開 `read_only=False`；`duckdb_write_lock` 預設逾時由 `15.0s` 放寬至 `60.0s`，跨容器鎖衝突重試上調至 `max_retries=8`（單步退避上限 3 秒），降低 `cron` 與 API 並存時發生 `DuckDBBusyError` 的機率。
+
+### 重要限制揭露
+- 若透過上游反向代理（如 Nginx／Cloudflare）運作且須阻擋特定高頻無頭爬蟲（例如 `meta-webindexer`），仍需搭配邊緣 WAF 或 Nginx 規則攔截，程式層僅負責降低既有公開端點與 Sitemap 暴露之資源消耗。
+
+---
+
 ## 2026-12-08 (v2.7.0 — 日頻投組防作弊回測證明、免費 PIT 總經／SEC／MOPS 訊號、多策略模擬盤與唯讀視覺化分頁)
 
 ### 新增功能與行為變更

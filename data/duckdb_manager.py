@@ -41,7 +41,7 @@ class DuckDBManager:
     _INIT_LOCK = threading.RLock()
 
     @contextmanager
-    def _write_lock(self, timeout: float = 15.0):
+    def _write_lock(self, timeout: float = 60.0):
         """跨執行緒與跨進程安全排他寫入鎖"""
         with self._WRITE_LOCK:
             with duckdb_write_lock(self.db_path, timeout=timeout):
@@ -73,7 +73,7 @@ class DuckDBManager:
     def _get_connection(
         self, 
         read_only: bool = False, 
-        max_retries: int = 5, 
+        max_retries: int = 8, 
         retry_delay: float = 0.2,
         allow_downgrade: bool = False
     ) -> duckdb.DuckDBPyConnection:
@@ -85,7 +85,13 @@ class DuckDBManager:
                         self._SCHEMA_INITIALIZED_PATHS.add(self.db_path)
         for attempt in range(max_retries + 1):
             try:
-                return duckdb.connect(self.db_path, read_only=read_only)
+                con = duckdb.connect(self.db_path, read_only=read_only)
+                if read_only and self.db_path != ":memory:":
+                    try:
+                        con.execute("PRAGMA memory_limit='512MB'")
+                    except Exception:
+                        pass
+                return con
             except (duckdb.IOException, duckdb.ConnectionException, Exception) as exc:
                 err_msg = str(exc).lower()
                 is_diff_config = ("different configuration" in err_msg) or ("different config" in err_msg)
@@ -118,15 +124,54 @@ class DuckDBManager:
                     if is_lock_conflict or is_diff_config:
                         raise DuckDBBusyError(f"DuckDB connection busy (attempt {attempt + 1}/{max_retries + 1}): {exc}") from exc
                     raise
-                sleep_sec = retry_delay * (2 ** attempt) + random.uniform(0.01, 0.05)
+                sleep_sec = min(retry_delay * (2 ** attempt), 3.0) + random.uniform(0.01, 0.05)
                 logger.warning(
                     "⚠️ DuckDB 連線異常 (attempt %d/%d, read_only=%s)，將於 %.2fs 後重試: %s",
                     attempt + 1, max_retries, read_only, sleep_sec, exc
                 )
                 time.sleep(sleep_sec)
 
+    _REQUIRED_SCHEMA_TABLES = (
+        "predictions",
+        "macro_regimes",
+        "tw_daily_bars",
+        "market_universe",
+        "universe_sync_runs",
+        "company_fundamentals",
+        "company_profiles",
+        "company_networks",
+        "company_tenders",
+        "podcast_episodes",
+        "paper_rebalance_intents",
+        "tw_industry_chains",
+        "discovery_candidates",
+        "decision_verdicts",
+        "watchlist_items",
+        "earnings_calls",
+        "global_daily_bars",
+    )
+
+    def _schema_ready_read_only(self) -> bool:
+        """Fast read-only check so existing DBs skip taking _write_lock() during startup."""
+        if not self.db_path or self.db_path == ":memory:" or not os.path.exists(self.db_path):
+            return False
+        try:
+            if os.path.getsize(self.db_path) <= 0:
+                return False
+            with self._get_connection(read_only=True, max_retries=2, retry_delay=0.05) as con:
+                existing = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+                if not all(tbl in existing for tbl in self._REQUIRED_SCHEMA_TABLES):
+                    return False
+                con.execute("SELECT decision_slot FROM podcast_episodes LIMIT 0")
+                con.execute("SELECT tri_model_consensus FROM predictions LIMIT 0")
+            return True
+        except Exception:
+            return False
+
     def _init_schema(self):
         """初始化表格結構 (若不存在則建立)"""
+        if self._schema_ready_read_only():
+            return True
         try:
             with self._write_lock(), duckdb.connect(self.db_path, read_only=False) as con:
                 con.execute("""

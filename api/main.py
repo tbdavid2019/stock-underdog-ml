@@ -1166,6 +1166,26 @@ def get_agent_skill():
 _SITEMAP_CACHE: Optional[str] = None
 _SITEMAP_CACHE_TS: float = 0.0
 _SITEMAP_LOCK = threading.Lock()
+_EXCLUDED_SECURITY_TYPES = {
+    "DERIVATIVE WARRANTS",
+    "CALLABLE BULL/BEAR CONTRACTS",
+    "WARRANT",
+    "CBBC",
+}
+
+
+def _is_warrant_symbol(ticker: Optional[str], security_type: Optional[str] = None) -> bool:
+    """Return True for derivative warrants / CBBCs that should not pollute SEO sitemaps."""
+    if security_type and str(security_type).strip().upper() in _EXCLUDED_SECURITY_TYPES:
+        return True
+    if not ticker:
+        return False
+    tk = str(ticker).strip().upper()
+    if tk.endswith(".TW") or tk.endswith(".TWO"):
+        base = tk.split(".", 1)[0]
+        if len(base) > 5:
+            return True
+    return False
 
 
 @app.api_route("/s/{ticker:path}", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
@@ -1182,7 +1202,7 @@ def public_stock_dossier(ticker: str):
             headers={"X-Robots-Tag": "noindex, nofollow"}
         )
 
-    db = DuckDBManager()
+    db = DuckDBManager(init_schema=False)
     resolved = db.resolve_ticker(clean_ticker)
     canonical_ticker = resolved.get("ticker", clean_ticker) if resolved else clean_ticker
     ticker_name = resolved.get("name") if resolved else None
@@ -1274,22 +1294,35 @@ def public_stock_dossier(ticker: str):
                 if cp_row[2]:
                     business_summary = cp_row[2]
 
-            # 5. 查同產業/市場 4-6 檔 Peers (以 ROW_NUMBER 去重確保單一標的僅出現最新一筆)
+            # 5. 查同產業/市場 6 檔核心 Peers (先取最新快照前 6 檔再補最新預測價格，避免全表掃描)
             peer_rows = con.execute("""
-                WITH latest_preds AS (
-                    SELECT ticker, current_price,
-                           ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY timestamp DESC) as rn
-                    FROM predictions
-                )
-                SELECT m.normalized_symbol, COALESCE(m.name_local, m.name_en), m.market, p.current_price
+                SELECT m.normalized_symbol, COALESCE(m.name_local, m.name_en), m.market
                 FROM market_universe m
-                LEFT JOIN latest_preds p ON m.normalized_symbol = p.ticker AND p.rn = 1
-                WHERE (m.market_category = ? OR m.market = ?)
+                WHERE m.snapshot_date = (SELECT MAX(snapshot_date) FROM market_universe)
+                  AND m.listing_status = 'ACTIVE'
+                  AND (m.security_type IN ('EQUITY', 'ETF', 'SHRS') OR m.security_type IS NULL)
+                  AND (m.market_category = ? OR m.market = ?)
                   AND m.normalized_symbol NOT IN (?, ?)
+                  AND NOT (m.market = 'TW' AND length(split_part(m.normalized_symbol, '.', 1)) > 5)
                 LIMIT 6
             """, [industry, market, canonical_ticker, clean_ticker]).fetchall()
+            peer_prices = {}
+            peer_tickers = [r[0] for r in peer_rows if r and r[0]]
+            if peer_tickers:
+                placeholders = ",".join("?" for _ in peer_tickers)
+                for pt, pprice in con.execute(f"""
+                    SELECT ticker, current_price
+                    FROM (
+                        SELECT ticker, current_price,
+                               ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY timestamp DESC) as rn
+                        FROM predictions
+                        WHERE ticker IN ({placeholders})
+                    ) t
+                    WHERE rn = 1
+                """, peer_tickers).fetchall():
+                    peer_prices[pt] = pprice
             peers = [
-                {"ticker": r[0], "name": r[1] or r[0], "market": r[2] or market, "current_price": r[3]}
+                {"ticker": r[0], "name": r[1] or r[0], "market": r[2] or market, "current_price": peer_prices.get(r[0])}
                 for r in peer_rows
             ]
     except Exception as e:
@@ -1352,7 +1385,8 @@ def public_stock_dossier(ticker: str):
 
     try:
         content = _render_ssr_template("ticker_seo.html", context)
-        return HTMLResponse(content=content, status_code=200)
+        headers = {"X-Robots-Tag": "noindex, nofollow"} if _is_warrant_symbol(canonical_ticker) else None
+        return HTMLResponse(content=content, status_code=200, headers=headers)
     except Exception as e:
         logger.error(f"Failed to render ticker_seo.html for {canonical_ticker}: {e}")
         return HTMLResponse(content="<h1>500 Internal Server Error</h1>", status_code=500)
@@ -1361,7 +1395,8 @@ def public_stock_dossier(ticker: str):
 @app.api_route("/sitemap.xml", methods=["GET", "HEAD"], include_in_schema=False)
 def sitemap_xml():
     """
-    動態 Sitemap 生成器，具備 1 小時快取，<lastmod> 精確採用各標的最新實際交易日。
+    動態 Sitemap 生成器，具備 1 小時快取，<lastmod> 精確採用各標的最新實際交易日，
+    並排除權證與牛熊證等衍生性商品以避免爬蟲資源耗竭。
     """
     global _SITEMAP_CACHE, _SITEMAP_CACHE_TS
     now = time.time()
@@ -1369,7 +1404,7 @@ def sitemap_xml():
         if _SITEMAP_CACHE is not None and (now - _SITEMAP_CACHE_TS < 3600):
             return Response(content=_SITEMAP_CACHE, media_type="application/xml", headers={"Cache-Control": "public, max-age=3600"})
 
-    db = DuckDBManager()
+    db = DuckDBManager(init_schema=False)
     ticker_lastmod = {}
     default_date = datetime.date.today().isoformat()
 
@@ -1384,36 +1419,41 @@ def sitemap_xml():
                     GROUP BY ticker
                 """).fetchall()
                 for t, ts in p_rows:
-                    if t:
+                    if t and not _is_warrant_symbol(t):
                         ticker_lastmod[t] = ts[:10] if ts else default_date
             except Exception:
                 pass
 
-            # 2. tw_daily_bars 活躍標的
+            # 2. tw_daily_bars 活躍現股/ETF (排除台股 6 碼以上權證與衍生性標的)
             try:
                 b_rows = con.execute("""
                     SELECT ticker, CAST(MAX(date) AS VARCHAR)
                     FROM tw_daily_bars
                     WHERE ticker IS NOT NULL
+                      AND length(split_part(ticker, '.', 1)) <= 5
                     GROUP BY ticker
                 """).fetchall()
                 for t, d in b_rows:
-                    if t and t not in ticker_lastmod:
+                    if t and not _is_warrant_symbol(t) and t not in ticker_lastmod:
                         ticker_lastmod[t] = d[:10] if d else default_date
             except Exception:
                 pass
 
-            # 3. market_universe 補充核心標的 (上限 1000 檔避免 sitemap 過巨)
+            # 3. market_universe 補充核心標的 (僅取最新快照股票/ETF，上限 1000 檔避免 sitemap 過巨)
             if len(ticker_lastmod) < 500:
                 try:
                     m_rows = con.execute("""
-                        SELECT normalized_symbol, CAST(snapshot_date AS VARCHAR)
+                        SELECT normalized_symbol, CAST(snapshot_date AS VARCHAR), security_type
                         FROM market_universe
-                        WHERE normalized_symbol IS NOT NULL AND listing_status = 'ACTIVE'
+                        WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM market_universe)
+                          AND normalized_symbol IS NOT NULL
+                          AND listing_status = 'ACTIVE'
+                          AND (security_type IN ('EQUITY', 'ETF', 'SHRS') OR security_type IS NULL)
+                          AND NOT (market = 'TW' AND length(split_part(normalized_symbol, '.', 1)) > 5)
                         LIMIT 1000
                     """).fetchall()
-                    for sym, d in m_rows:
-                        if sym and sym not in ticker_lastmod:
+                    for sym, d, sec_type in m_rows:
+                        if sym and not _is_warrant_symbol(sym, sec_type) and sym not in ticker_lastmod:
                             ticker_lastmod[sym] = d[:10] if d else default_date
                 except Exception:
                     pass

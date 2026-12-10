@@ -71,10 +71,16 @@ class ForecastStore:
                 event_id VARCHAR PRIMARY KEY, payload_json VARCHAR NOT NULL, status VARCHAR NOT NULL DEFAULT 'pending',
                 attempts INTEGER NOT NULL DEFAULT 0, last_error VARCHAR, created_at TIMESTAMPTZ DEFAULT current_timestamp)""")
 
-    def _connect(self, max_retries: int = 5, retry_delay: float = 0.15):
+    def _connect(self, max_retries: int = 8, retry_delay: float = 0.15):
         for attempt in range(max_retries + 1):
             try:
-                return duckdb.connect(self.db_path, read_only=self.read_only)
+                con = duckdb.connect(self.db_path, read_only=self.read_only)
+                if self.read_only and self.db_path != ":memory:":
+                    try:
+                        con.execute("PRAGMA memory_limit='512MB'")
+                    except Exception:
+                        pass
+                return con
             except Exception as exc:
                 err_msg = str(exc).lower()
                 is_lock = any(k in err_msg for k in ("conflicting lock", "could not set lock", "unique file handle", "resource temporarily unavailable"))
@@ -88,7 +94,7 @@ class ForecastStore:
                     if is_lock:
                         raise DuckDBBusyError(f"ForecastStore DuckDB connection busy: {exc}") from exc
                     raise
-                sleep_dur = retry_delay * (2 ** attempt) + random.uniform(0.01, 0.05)
+                sleep_dur = min(retry_delay * (2 ** attempt), 3.0) + random.uniform(0.01, 0.05)
                 time.sleep(sleep_dur)
 
     @contextmanager
@@ -452,63 +458,81 @@ class ForecastStore:
             safe_error = "remote_write_failed" if error else None
             con.execute("UPDATE supabase_outbox SET status=?, attempts=attempts+1, last_error=? WHERE event_id=?", [status, safe_error, event_id])
 
-    def query_records(self, as_of: str | dt.datetime | None = None, *, strict_tz: bool = False) -> list[dict[str, Any]]:
+    def query_records(
+        self,
+        as_of: str | dt.datetime | None = None,
+        *,
+        strict_tz: bool = False,
+        ticker: str | None = None,
+        market: str | None = None,
+        horizon: int | None = None,
+        min_target_date: str | None = None,
+        settled_only: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return forecast/settlement rows visible at an optional ISO as-of cutoff.
 
-        When `as_of` is given, enforces `issued_at <= as_of AND created_at <= as_of`
-        on EVERY row (including rows without actuals) to prevent retroactive backfill leaks.
-        When `strict_tz=True`, rejects naive timestamps and missing `issued_at`/`created_at`
-        fail-closed instead of silently appending.
+        Supports optional SQL filter pushdown (`ticker`, `market`, `horizon`,
+        `min_target_date`, `settled_only`) and streams rows in bounded chunks
+        to avoid loading all historical JSON blobs into RAM at once.
         """
         cutoff = _as_utc(as_of, reject_naive=strict_tz) if as_of is not None else None
-        try:
-            with self._lock(), self._connect() as con:
-                rows = con.execute("""SELECT f.forecast_id,f.payload_json,f.issued_at,f.created_at,
-                    a.actual_version_id,a.payload_json,a.status,a.verified_at,a.invalidated_at
-                    FROM forecast_records f LEFT JOIN forecast_actuals a ON a.forecast_id=f.forecast_id
-                    ORDER BY f.created_at,f.forecast_id,a.verified_at,a.actual_version_id""").fetchall()
-        except DuckDBBusyError:
-            raise
-        except duckdb.CatalogException:
-            # A newly deployed service may precede the first forecast run. This
-            # is an empty evidence set, not an application crash or fake score.
-            return []
+        where_clauses: list[str] = []
+        args: list[Any] = []
+        if ticker:
+            where_clauses.append("UPPER(f.ticker) = UPPER(?)")
+            args.append(str(ticker).strip())
+        if market:
+            where_clauses.append("UPPER(f.market) = UPPER(?)")
+            args.append(str(market).strip())
+        if horizon is not None:
+            where_clauses.append("f.horizon = ?")
+            args.append(int(horizon))
+        if min_target_date:
+            where_clauses.append("CAST(f.target_date AS VARCHAR) >= ?")
+            args.append(str(min_target_date)[:10])
+        if settled_only:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM forecast_actuals sa WHERE sa.forecast_id = f.forecast_id AND sa.status = 'settled')"
+            )
 
-        grouped: dict[str, list[tuple[Any, ...]]] = {}
-        for row in rows:
-            grouped.setdefault(str(row[0]), []).append(row)
+        where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        sql = (
+            "SELECT f.forecast_id,f.payload_json,f.issued_at,f.created_at,"
+            "a.actual_version_id,a.payload_json,a.status,a.verified_at,a.invalidated_at "
+            "FROM forecast_records f LEFT JOIN forecast_actuals a ON a.forecast_id=f.forecast_id"
+            f"{where_sql} "
+            "ORDER BY f.created_at,f.forecast_id,a.verified_at,a.actual_version_id"
+        )
 
         min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-        out = []
-        for _, group_rows in grouped.items():
+        out: list[dict[str, Any]] = []
+
+        def _flush_group(group_rows: list[tuple[Any, ...]]) -> None:
+            if not group_rows:
+                return
             _, forecast_json, row_issued_at, row_created_at, *_ = group_rows[0]
             f = json.loads(forecast_json)
             if cutoff is not None or strict_tz:
                 raw_issued = f.get("issued_at") if f.get("issued_at") is not None else row_issued_at
                 if raw_issued is None:
-                    continue
+                    return
                 try:
                     issued_utc = _as_utc(raw_issued, reject_naive=strict_tz)
                 except (TypeError, ValueError):
-                    continue
+                    return
                 if cutoff is not None and issued_utc > cutoff:
-                    continue
+                    return
 
                 created_candidates = [c for c in (row_created_at, f.get("created_at")) if c is not None]
                 if strict_tz and not created_candidates:
-                    continue
-                created_invalid = False
+                    return
                 for cand in created_candidates:
                     try:
                         created_utc = _as_utc(cand, reject_naive=strict_tz)
                     except (TypeError, ValueError):
-                        created_invalid = True
-                        break
+                        return
                     if cutoff is not None and created_utc > cutoff:
-                        created_invalid = True
-                        break
-                if created_invalid:
-                    continue
+                        return
 
             best_rank: tuple[int, int, dt.datetime, str] | None = None
             best_entry: dict[str, Any] | None = None
@@ -557,4 +581,33 @@ class ForecastStore:
                 out.append(best_entry)
             else:
                 out.append({"forecast": f, "actual": None, "status": "unverified"})
+
+        try:
+            with self._lock(), self._connect() as con:
+                cur = con.execute(sql, args)
+                current_fid: str | None = None
+                current_group: list[tuple[Any, ...]] = []
+                while True:
+                    chunk = cur.fetchmany(4096)
+                    if not chunk:
+                        break
+                    for row in chunk:
+                        fid = str(row[0])
+                        if current_fid is None:
+                            current_fid = fid
+                            current_group = [row]
+                        elif fid == current_fid:
+                            current_group.append(row)
+                        else:
+                            _flush_group(current_group)
+                            current_fid = fid
+                            current_group = [row]
+                if current_group:
+                    _flush_group(current_group)
+        except DuckDBBusyError:
+            raise
+        except duckdb.CatalogException:
+            # A newly deployed service may precede the first forecast run. This
+            # is an empty evidence set, not an application crash or fake score.
+            return []
         return out

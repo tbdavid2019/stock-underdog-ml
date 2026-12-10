@@ -40,7 +40,7 @@ def is_current_thread_holding_write_lock(db_path: str) -> bool:
 
 
 @contextmanager
-def duckdb_write_lock(db_path: str, timeout: float = 15.0) -> Generator[None, None, None]:
+def duckdb_write_lock(db_path: str, timeout: float = 60.0) -> Generator[None, None, None]:
     """
     Acquire an exclusive cross-process write lock for the given DuckDB path using fcntl.flock.
     If db_path is ':memory:', file locking is safely bypassed.

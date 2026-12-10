@@ -425,7 +425,15 @@ def get_ticker_history(
         records = []
     try:
         store = ForecastStore(db.db_path, read_only=True)
-        evidence = store.query_records(as_of=datetime.now(timezone.utc).isoformat())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if isinstance(store, ForecastStore):
+            evidence = store.query_records(
+                as_of=now_iso,
+                ticker=resolved["ticker"],
+                horizon=1,
+            )
+        else:
+            evidence = store.query_records(as_of=now_iso)
     except Exception:
         # Older databases do not yet contain the verification schema.
         evidence = []
