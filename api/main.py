@@ -1299,7 +1299,7 @@ def public_stock_dossier(ticker: str):
                 SELECT m.normalized_symbol, COALESCE(m.name_local, m.name_en), m.market
                 FROM market_universe m
                 WHERE m.snapshot_date = (SELECT MAX(snapshot_date) FROM market_universe)
-                  AND m.listing_status = 'ACTIVE'
+                  AND (m.listing_status IS NULL OR UPPER(m.listing_status) NOT IN ('DELISTED', 'INACTIVE', 'SUSPENDED'))
                   AND (m.security_type IN ('EQUITY', 'ETF', 'SHRS') OR m.security_type IS NULL)
                   AND (m.market_category = ? OR m.market = ?)
                   AND m.normalized_symbol NOT IN (?, ?)
