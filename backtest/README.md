@@ -55,7 +55,8 @@
 - `portfolio_backtest.py` - **多資產 PIT 投組回測引擎**：整合雙軌價格口徑（`raw_*` 撮合/帳本/現金股息單計 + `adj_*` 訊號/ATR/含息總報酬基準）、四重出場與強制零約束優化、Purged + Embargoed Walk-Forward、參數網格多重檢定校正（Bonferroni / BH-FDR）、多資金容量壓力掃描、基礎模型同台比較與 Multi-Sleeve 歸因／分 Regime 統計。
 - `regime_allocator.py` - **Multi-Sleeve 與 PIT Regime 動態配置器**：實作 `AlphaSleeveSpec`、`RegimeAllocatorSpec`、`classify_pit_regime()`（五層 fail-safe 優先序）、`allocate_sleeve_weights()`（`s + H <= t` 結算邊界、RankIC Softmax 與單純形盒約束投影）及 `compute_regime_performance_breakdown()`。
 - `rebalance_core.py` - **共用調倉與風控執行核心**：投組回測與模擬盤共用同源 `plan_rebalance_session` 與 `execute_planned_rebalance`。
-- `metrics.py` - **量化投組審核四大支柱**：Newey-West HAC CAPM Alpha、統一超額報酬口徑 Sharpe / Sortino / Circular Block Bootstrap 95% CI、非負回撤與 Calmar、多重檢定校正。
+- `factor_lab.py` - **PIT 橫截面因子研究引擎 (`Factor Lab`)**：實作 `open(t+1) -> close(t+H)` 前瞻報酬（含 `adj_open` 推導與 `delist_return` 下市結算）、平均秩 RankIC / Pearson IC、嚴格樣本門檻 HAC、跨家族不重複計數 BH-FDR、Jegadeesh-Titman `1/h` 重疊分層 Quintile、分市況 `ic_by_regime`、`rolling_60d_decay_windows`、多因子共線性與兩階段產業／Beta 殘差中性化。
+- `metrics.py` - **量化投組審核四大支柱**：Newey-West HAC CAPM Alpha、單樣本均值 HAC（`compute_mean_hac_tstat`）、統一超額報酬口徑 Sharpe / Sortino / Circular Block Bootstrap 95% CI、非負回撤與 Calmar、多重檢定校正。
 - `run_backtest.sh` - 自動化執行腳本（用於 cron）
 
 ---
@@ -258,6 +259,54 @@ python scripts/run_portfolio_backtest.py \
 3. **袖套歸因與分 Regime 績效 (`sleeve_attribution` / `by_regime`)**：
    - 輸出 `gross_return`、`cost_drag`、`net_return`（`gross_return - cost_drag == net_return`）、`cost_breakdown`、`top_bottom_tickers`（`top_5` / `bottom_5`）與 `sleeve_contributions`（滿足 `sum(sleeve_contributions) + interaction_and_cost_residual == net_return`）。
    - `by_regime` 嚴格以 `t - 1` 決策日判定之 `regime(t-1)` 對齊 `t` 日報酬，採同 Regime 連續段落內（within-episode）最大回撤；樣本數 `N < 20`（或報酬標準差為零）時，`annualized_return` 與 `excess_sharpe` 一律回傳 `null` 並標註 `insufficient_samples`（或 `zero_variance`）。
+
+---
+
+## 🧪 PIT 橫截面因子研究引擎 (`factor_lab.py` & `scripts/run_factor_lab.py`)
+
+`backtest/factor_lab.py` 與 `scripts/run_factor_lab.py` 提供完全離線、嚴格 Point-in-Time (PIT) 的橫截面因子研究與統計檢驗管線，並將完整診斷報告寫入 DuckDB `factor_research_runs`。
+
+### CLI 執行方式 (`scripts/run_factor_lab.py`)
+
+```bash
+# 離線 PIT 因子評測（replay_vintage_id 模式，Beta 中性化並持久化至 DuckDB）
+python scripts/run_factor_lab.py \
+  --market TW --start 2024-03-01 --end 2026-06-30 \
+  --tickers 2330.TW 2317.TW 2454.TW 2308.TW 2881.TW 2882.TW \
+  --benchmark 0050.TW \
+  --factors momentum,ma_pullback,low_vol,institutional_flow,fundamental_pit \
+  --horizons 1,5,10,20 \
+  --neutralization beta \
+  --research-family-id tw_core_alphas \
+  --pit-mode replay_vintage_id --vintage-id v20260630 \
+  --output /tmp/factor_lab_report.json
+
+# 啟用產業 + Beta 雙因子中性化（dry-run 不寫入 DuckDB）
+python scripts/run_factor_lab.py \
+  --market US --start 2024-03-01 --end 2026-06-30 \
+  --tickers AAPL MSFT NVDA AMZN GOOGL META JPM XOM \
+  --benchmark SPY --factors momentum,ma_pullback,low_vol \
+  --horizons 5,20 --neutralization sector_beta \
+  --sector-map-json @sectors_us.json \
+  --research-family-id us_core_alphas \
+  --pit-mode live_pit --no-persist
+```
+
+### 核心方法論與防作弊設計
+
+1. **前瞻報酬與 Jegadeesh-Titman `1/h` 重疊分層 (`_compute_jt_quintile_and_turnover`)**：
+   - 以 0-based 交易日索引計算 `open(t+1) -> close(t+H)` 還原總報酬（優先採 `adj_open > 0`，缺漏則推導為 `raw_open * (adj_close / raw_close)`；停牌缺值不前向填補，計入 `forward_drop_rate`；下市標的依 `delist_return` 結算）。
+   - 對 `h > 1` 採 Jegadeesh-Titman `1/h` 重疊 tranche 每日 mark-to-market 報酬複利，避免多日重疊視窗虛增 `~h` 倍年化報酬；當截面有效標的數 `< 2 * n_quantiles` 時自動降階並於報表揭露 `quantile_granularity`。
+   - 同步輸出滯後 `1/5/10/20` 日排序自我相關半衰期、頂層分組換手率及多因子橫截面相關矩陣（標記 `|corr| >= 0.7` 冗餘因子對）。
+2. **嚴格樣本門檻 HAC 與跨家族 BH-FDR (`compute_mean_hac_tstat` / `research_family_id`)**：
+   - 針對前瞻步長 `H`，設 `max_lag = max(H - 1, int(4 * (N / 100)^(2/9)))`，並強制 **`N >= max(30, max_lag + 3)`**；不足時回傳 `status: "insufficient_samples"`、`t_stat: null`、`p_value: null` 與 `is_statistically_significant: false`。
+   - DuckDB `factor_research_runs.run_pvalues_json` **僅儲存單次執行本身的原始 p-value 清單**；同一 `research_family_id` 再次執行時，CLI 透過 `DuckDBManager.get_family_run_pvalues()` 彙整歷史列即時重算全家族 Bonferroni 與 BH-FDR，遞增 `family_correction_version` 與 `family_trials_tested` 而不重複計數。
+3. **分市況條件 IC 與失靈區間偵測 (`ic_by_regime` / `rolling_60d_decay_windows`)**：
+   - 提供已填入觀測值之 `CovariateStore` 時，依決策日 `regime(t)` 統計 `summary["ic_by_regime"]`（`mean_rank_ic` 需 `N >= max(10, H)`、`ic_ir` 需 `N >= 20` 且標準差 `> 1e-12`，並揭露 `effective_independent_obs = round(N / H, 2)` 與 `overlapping_small_sample`）；未提供總經資料時誠實標記 `regime_diagnostics_status: "unavailable"`，不假造 `insufficient_macro_data`。
+   - `decay_stats["rolling_60d_decay_windows"]` 偵測 `min_periods=60` 滾動 RankIC 連續 `>= 20` 交易日 `<= 0` 之失靈起迄日與主導市況。
+4. **兩階段產業／Beta 殘差中性化 (`estimate_rolling_market_beta` / `neutralize_factor_cross_section`)**：
+   - 滾動市場 Beta 嚴格僅使用 `< decision_session` 之重疊還原報酬（60 日視窗、至少 30 日重疊且基準變異數 `> 1e-12`）。
+   - 支援 `none | sector | beta | sector_beta`：先執行硬排除（黑天鵝、停牌、非有限值與啟用 Beta 中性化時缺 Beta 之標的），再進行預 winsorize（`[-3, 3]`）、將樣本數 `< 2` 之孤立產業併入 `"_OTHER_"`、`np.linalg.lstsq(..., rcond=1e-8)` 殘差化與線性 Z-score，並以 `<= 1e-6` 正交性驗證 fail-closed；若採靜態產業快照（`current_static_snapshot`），強制標記 `no_lookahead_verified: false`、`no_oos_parameter_selection: false` 與 `no_survivorship_bias: false`。
 
 ---
 

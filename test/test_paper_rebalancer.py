@@ -934,3 +934,45 @@ def test_paper_corporate_action_queued_when_suspended_and_applied_on_resume(tmp_
     assert json.loads(pending_after or "{}") == {}
 
 
+def test_paper_rebalance_persists_sector_map_sha256_in_intent_and_payload(tmp_path: Path) -> None:
+    from backtest.signal_engine import compute_canonical_sha256
+
+    db_path = tmp_path / "paper_sector_sha.duckdb"
+    days = _trading_days("US", date(2025, 1, 2), 45)
+    tickers = _seed_us_multi_stock_db(db_path, days[:42])
+    spec = _us_spec(top_k=2)
+    bind_strategy_account(db_path, account_id="us_sec_sha", spec=spec, initial_cash=100_000.0)
+
+    sector_map = {tk: ("TECH" if idx % 2 == 0 else "FIN") for idx, tk in enumerate(tickers)}
+    expected_sha = compute_canonical_sha256(sector_map)
+
+    res = run_paper_rebalance(
+        db_path,
+        account_id="us_sec_sha",
+        decision_session=days[39],
+        execution_session=days[40],
+        tickers=tickers,
+        sector_map=sector_map,
+    )
+    assert res["sector_map_sha256"] == expected_sha
+
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        row = con.execute(
+            "SELECT planned_executions_json FROM paper_rebalance_intents WHERE account_id = ?",
+            ["us_sec_sha"],
+        ).fetchone()
+    assert row is not None
+    frozen = json.loads(row[0])
+    assert frozen["sector_map_sha256"] == expected_sha
+
+    # Idempotent replay returns the frozen sector_map_sha256
+    replay = run_paper_rebalance(
+        db_path,
+        account_id="us_sec_sha",
+        decision_session=days[39],
+        execution_session=days[40],
+        tickers=tickers,
+    )
+    assert replay["reused_intent"] is True
+    assert replay["sector_map_sha256"] == expected_sha
+

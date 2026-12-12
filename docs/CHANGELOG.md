@@ -6,6 +6,20 @@
 
 ---
 
+## 2026-12-12 (v2.7.6 — Factor Research Lab CLI、端對端持久化驗證與文件)
+
+### 變更項目
+- **離線 PIT Factor Lab CLI (`scripts/run_factor_lab.py`)**：
+  - 新增 `scripts/run_factor_lab.py`，支援 `--market` (`TW`/`US`)、`--start`、`--end`、`--tickers`、`--benchmark`、`--factors`（`momentum,ma_pullback,low_vol,institutional_flow,fundamental_pit`）、`--horizons`、`--neutralization`（`none|sector|beta|sector_beta`）、`--research-family-id`、`--pit-mode`（`replay_vintage_id|live_pit`）、`--vintage-id`、`--db-path`、`--no-persist`、`--output` 與 `--sector-map-json`。
+  - 全程離線由 `DuckDBManager.query_backtest_daily_bars(...)` 載入 PIT 行情並透過 `backtest/signal_engine.py` 與 `backtest/factor_lab.py` 計算跨日因子截面、Jegadeesh-Titman `1/h` 重疊分層、嚴格樣本門檻 HAC（`N >= max(30, max_lag + 3)`）、可選 `CovariateStore` 驅動之 `ic_by_regime`／`rolling_60d_decay_windows`、以及兩階段產業／Beta 殘差中性化。
+  - 持久化時透過 `DuckDBManager.save_factor_research_run_with_family_fdr(...)` 在單一寫入鎖交易內原子彙整同家族既有 `run_pvalues_json` 與最新 `family_correction_version` 重算跨家族 Bonferroni / BH-FDR（更新 `family_correction_version`、`family_trials_tested` 與 `summary["family_multiple_testing"]`）並寫入 DuckDB；`get_factor_research_run` 同步回傳 `latest_family_correction_version` 與 `family_correction_is_latest` 旗標。
+  - `compute_mean_hac_tstat` 支援 `session_indices` 實際交易日距、`estimate_rolling_market_beta` 支援 `decision_at`/`pit_mode` 雙重 PIT 過濾與回溯污染傳播、Jegadeesh-Titman `1/h` 固定 `h` 槽位（未滿槽與無訊號日以 `0.0` 現金計入每日序列）、`data_snapshot_sha256` 覆蓋完整輸入數值與 `sector_map_sha256`（同步納入回測與模擬盤凍結意圖）。
+- **端對端離線測試與研究文件 (`test/test_factor_lab.py`, `backtest/README.md`)**：
+  - 於 `test/test_factor_lab.py` 新增 `TestFactorLabCLI`，以合成 `backtest_daily_bars` 暫存 DuckDB 驗證 `scripts/run_factor_lab.py` 離線執行、嚴格 JSON 輸出、`factor_research_runs` 持久化、同 `research_family_id` 二次執行遞增版本與家族試驗數無重複計數，以及 `--no-persist` 行為。
+  - 於 `backtest/README.md` 補齊 `backtest/factor_lab.py` 與 `scripts/run_factor_lab.py` CLI 範例、Jegadeesh-Titman `1/h` 分層、HAC 門檻、跨家族 BH-FDR、`ic_by_regime` / `rolling_60d_decay_windows` 與兩階段中性化規範說明。
+
+---
+
 ## 2026-12-12 (v2.7.5 — Multi-Sleeve Alpha 框架與 PIT Regime 動態配置器)
 
 ### 變更項目

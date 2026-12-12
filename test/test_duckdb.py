@@ -970,6 +970,317 @@ class TestDuckDBManager(unittest.TestCase):
                 if os.path.exists(path):
                     os.remove(path)
 
+    @staticmethod
+    def _make_factor_research_row(
+        run_id: str = "fr-run-1",
+        *,
+        research_family_id: str = "fam-momentum-v1",
+        family_correction_version: int = 1,
+        market: str = "US",
+        trials_tested: int = 2,
+        family_trials_tested: int = 2,
+        run_pvalues=None,
+        created_at: str = "2026-10-01T12:00:00Z",
+    ):
+        return {
+            "run_id": run_id,
+            "research_family_id": research_family_id,
+            "family_correction_version": family_correction_version,
+            "market": market,
+            "start_date": "2024-01-02",
+            "end_date": "2025-12-31",
+            "config_sha256": "cfg-sha-001",
+            "data_snapshot_sha256": "snap-sha-001",
+            "report_tier": "exploratory_survivorship_biased_replay",
+            "no_survivorship_bias": False,
+            "no_lookahead_verified": False,
+            "no_oos_parameter_selection": False,
+            "neutralization_mode": "sector_beta",
+            "sector_classification_vintage": "current_static_snapshot",
+            "source_tiers": {"bars": "exploratory_yfinance", "sector": "current_static_snapshot"},
+            "trials_tested": trials_tested,
+            "family_trials_tested": family_trials_tested,
+            "run_pvalues": [0.012, 0.24] if run_pvalues is None else run_pvalues,
+            "factors": ["momentum_20d", "low_vol_60d"],
+            "horizons": [5, 20],
+            "summary": {
+                "ic_by_regime": {"bull": {"momentum_20d": {"5": {"mean_ic": 0.045}}}},
+                "bh_fdr_rejected": 1,
+            },
+            "ic_series": {"momentum_20d": {"5": [{"date": "2024-01-05", "ic": 0.05}]}},
+            "quantile_stats": {"momentum_20d": {"5": {"spread_ann": 0.12}}},
+            "decay_stats": {"rolling_60d_decay_windows": []},
+            "correlation_matrix": {"factors": ["momentum_20d", "low_vol_60d"], "matrix": [[1.0, -0.15], [-0.15, 1.0]]},
+            "created_at": created_at,
+        }
+
+    def test_factor_research_runs_schema_and_legacy_migration(self):
+        """驗證 factor_research_runs 26 欄結構及對缺少該表的舊版 DuckDB 之自動遷移與冪等性"""
+        legacy_db = "test/scratch/test_legacy_factor_research_migration.duckdb"
+        if os.path.exists(legacy_db):
+            os.remove(legacy_db)
+        DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(legacy_db)
+
+        try:
+            DuckDBManager(db_path=legacy_db)
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(legacy_db)
+            with duckdb.connect(legacy_db, read_only=False) as con:
+                con.execute("DROP TABLE factor_research_runs;")
+
+            pre_mgr = DuckDBManager(db_path=legacy_db, init_schema=False)
+            self.assertFalse(pre_mgr._schema_ready_read_only())
+
+            migrated_mgr = DuckDBManager(db_path=legacy_db)
+            self.assertTrue(migrated_mgr._schema_ready_read_only())
+
+            with patch.object(migrated_mgr, "_schema_ready_read_only", return_value=False):
+                self.assertTrue(migrated_mgr._init_schema())
+            self.assertTrue(migrated_mgr._schema_ready_read_only())
+
+            with duckdb.connect(legacy_db, read_only=True) as con:
+                cols = [row[1] for row in con.execute("PRAGMA table_info('factor_research_runs')").fetchall()]
+                self.assertEqual(
+                    cols,
+                    [
+                        "run_id",
+                        "research_family_id",
+                        "family_correction_version",
+                        "market",
+                        "start_date",
+                        "end_date",
+                        "config_sha256",
+                        "data_snapshot_sha256",
+                        "report_tier",
+                        "no_survivorship_bias",
+                        "no_lookahead_verified",
+                        "no_oos_parameter_selection",
+                        "neutralization_mode",
+                        "sector_classification_vintage",
+                        "source_tiers_json",
+                        "trials_tested",
+                        "family_trials_tested",
+                        "run_pvalues_json",
+                        "factors_json",
+                        "horizons_json",
+                        "summary_json",
+                        "ic_series_json",
+                        "quantile_stats_json",
+                        "decay_stats_json",
+                        "correlation_matrix_json",
+                        "created_at",
+                    ],
+                )
+        finally:
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(legacy_db)
+            if os.path.exists(legacy_db):
+                os.remove(legacy_db)
+
+    def test_save_factor_research_run_rejects_nan_and_inf_strictly(self):
+        """驗證 save_factor_research_run 嚴格執行 allow_nan=False，拒絕 NaN/Infinity（含預序列化字串）"""
+        bad_nan = self._make_factor_research_row("bad-nan")
+        bad_nan["summary"] = {"mean_ic": float("nan")}
+        with self.assertRaises(ValueError):
+            self.mgr.save_factor_research_run(bad_nan)
+        self.assertIsNone(self.mgr.get_factor_research_run("bad-nan"))
+
+        bad_inf = self._make_factor_research_row("bad-inf")
+        bad_inf["ic_series"] = {"momentum_20d": [float("inf")]}
+        with self.assertRaises(ValueError):
+            self.mgr.save_factor_research_run(bad_inf)
+        self.assertIsNone(self.mgr.get_factor_research_run("bad-inf"))
+
+        bad_str = self._make_factor_research_row("bad-str")
+        bad_str["summary_json"] = '{"mean_ic": NaN}'
+        with self.assertRaises(ValueError):
+            self.mgr.save_factor_research_run(bad_str)
+        self.assertIsNone(self.mgr.get_factor_research_run("bad-str"))
+
+    def test_factor_research_run_save_get_list_and_family_pvalues(self):
+        """驗證 save/get/list（list 排除 ic_series）與同家族跨執行 p-value 累積不重複計數"""
+        run1 = self._make_factor_research_row(
+            "fr-run-1",
+            research_family_id="fam-alpha",
+            family_correction_version=1,
+            market="TW",
+            trials_tested=2,
+            family_trials_tested=2,
+            run_pvalues=[0.01, 0.25],
+            created_at="2026-10-01T10:00:00Z",
+        )
+        run2 = self._make_factor_research_row(
+            "fr-run-2",
+            research_family_id="fam-alpha",
+            family_correction_version=2,
+            market="TW",
+            trials_tested=1,
+            family_trials_tested=3,
+            run_pvalues=[0.03],
+            created_at="2026-10-02T10:00:00Z",
+        )
+        run3 = self._make_factor_research_row(
+            "fr-run-3",
+            research_family_id="fam-other",
+            family_correction_version=1,
+            market="US",
+            trials_tested=1,
+            family_trials_tested=1,
+            run_pvalues=[0.42],
+            created_at="2026-10-03T10:00:00Z",
+        )
+
+        self.mgr.save_factor_research_run(run1)
+        self.mgr.save_factor_research_run(run2)
+        self.mgr.save_factor_research_run(run3)
+
+        # 單筆查詢 (read_only=True) 包含完整欄位與 ic_series 及最新家族版本旗標
+        got1 = self.mgr.get_factor_research_run("fr-run-1")
+        self.assertIsNotNone(got1)
+        self.assertEqual(got1["run_id"], "fr-run-1")
+        self.assertEqual(got1["market"], "TW")
+        self.assertEqual(got1["start_date"], "2024-01-02")
+        self.assertEqual(got1["end_date"], "2025-12-31")
+        self.assertFalse(got1["no_lookahead_verified"])
+        self.assertFalse(got1["no_oos_parameter_selection"])
+        self.assertEqual(got1["run_pvalues"], [0.01, 0.25])
+        self.assertEqual(got1["source_tiers"]["bars"], "exploratory_yfinance")
+        self.assertIn("momentum_20d", got1["ic_series"])
+        self.assertEqual(got1["latest_family_correction_version"], 2)
+        self.assertFalse(got1["family_correction_is_latest"])
+
+        got2 = self.mgr.get_factor_research_run("fr-run-2")
+        self.assertIsNotNone(got2)
+        self.assertEqual(got2["latest_family_correction_version"], 2)
+        self.assertTrue(got2["family_correction_is_latest"])
+        self.assertIsNone(self.mgr.get_factor_research_run("nonexistent-run"))
+        self.assertIsNone(self.mgr.get_factor_research_run("  "))
+
+        # 清單查詢排除大型 ic_series_json blob 並支援過濾與分頁
+        tw_list = self.mgr.list_factor_research_runs(market="tw", limit=10, offset=0)
+        self.assertEqual([r["run_id"] for r in tw_list], ["fr-run-2", "fr-run-1"])
+        for item in tw_list:
+            self.assertNotIn("ic_series", item)
+            self.assertNotIn("ic_series_json", item)
+            self.assertIn("summary", item)
+
+        fam_page = self.mgr.list_factor_research_runs(
+            research_family_id="fam-alpha", limit=1, offset=1
+        )
+        self.assertEqual([r["run_id"] for r in fam_page], ["fr-run-1"])
+
+        # 跨執行同家族 p-value 查詢按時間順序回傳各自原始 p-value，避免重複計數
+        fam_pvals = self.mgr.get_family_run_pvalues("fam-alpha")
+        self.assertEqual(
+            fam_pvals,
+            [
+                {"run_id": "fr-run-1", "family_correction_version": 1, "run_pvalues": [0.01, 0.25]},
+                {"run_id": "fr-run-2", "family_correction_version": 2, "run_pvalues": [0.03]},
+            ],
+        )
+        flattened = [p for entry in fam_pvals for p in entry["run_pvalues"]]
+        self.assertEqual(flattened, [0.01, 0.25, 0.03])
+        self.assertEqual(self.mgr.get_family_run_pvalues("missing-fam"), [])
+
+    def test_save_factor_research_run_with_family_fdr_atomic_versioning(self):
+        """驗證 save_factor_research_run_with_family_fdr 在單一交易內原子遞增版本並重算家族多重檢定"""
+        r1 = self._make_factor_research_row(
+            "fr-atom-1",
+            research_family_id="fam-atomic",
+            family_correction_version=99,  # stale caller value must be overwritten atomically to 1
+            trials_tested=2,
+            family_trials_tested=2,
+            run_pvalues=[
+                {"trial_key": "mom|h=5", "p_value": 0.01},
+                {"trial_key": "vol|h=5", "p_value": 0.40},
+            ],
+            created_at="2026-10-01T10:00:00Z",
+        )
+        r1["summary"] = {
+            "status": "ok",
+            "trials": {
+                "mom|h=5": {"p_value": 0.01},
+                "vol|h=5": {"p_value": 0.40},
+            },
+        }
+        out1 = self.mgr.save_factor_research_run_with_family_fdr(r1)
+        self.assertEqual(out1["family_correction_version"], 1)
+        self.assertEqual(out1["family_trials_tested"], 2)
+        self.assertEqual(out1["summary"]["family_multiple_testing"]["family_correction_version"], 1)
+        self.assertEqual(out1["summary"]["family_multiple_testing"]["prior_trials_count"], 0)
+        self.assertAlmostEqual(out1["summary"]["trials"]["mom|h=5"]["family_bonferroni_p_value"], 0.02, places=10)
+
+        r2 = self._make_factor_research_row(
+            "fr-atom-2",
+            research_family_id="fam-atomic",
+            family_correction_version=1,  # stale caller value must be overwritten atomically to 2
+            trials_tested=1,
+            family_trials_tested=1,
+            run_pvalues=[{"trial_key": "rev|h=5", "p_value": 0.02}],
+            created_at="2026-10-02T10:00:00Z",
+        )
+        r2["summary"] = {
+            "status": "ok",
+            "trials": {"rev|h=5": {"p_value": 0.02}},
+        }
+        out2 = self.mgr.save_factor_research_run_with_family_fdr(r2)
+        self.assertEqual(out2["family_correction_version"], 2)
+        self.assertEqual(out2["family_trials_tested"], 3)
+        fmt2 = out2["summary"]["family_multiple_testing"]
+        self.assertEqual(fmt2["prior_trials_count"], 2)
+        self.assertEqual(fmt2["current_trials_count"], 1)
+        self.assertAlmostEqual(fmt2["bonferroni_p_values"][0], 0.06, places=10)
+        # BH-FDR for sorted [0.01, 0.02, 0.40] -> rank 2 (0.02): min(1, 0.02 * 3 / 2) = 0.03
+        self.assertAlmostEqual(fmt2["bh_fdr_p_values"][0], 0.03, places=10)
+        self.assertTrue(out2["summary"]["trials"]["rev|h=5"]["is_statistically_significant_fdr"])
+
+        got1 = self.mgr.get_factor_research_run("fr-atom-1")
+        got2 = self.mgr.get_factor_research_run("fr-atom-2")
+        self.assertEqual(got1["latest_family_correction_version"], 2)
+        self.assertFalse(got1["family_correction_is_latest"])
+        self.assertEqual(got2["latest_family_correction_version"], 2)
+        self.assertTrue(got2["family_correction_is_latest"])
+
+        # list_factor_research_runs computes latest_family_correction_version over full table
+        # even when WHERE or LIMIT/OFFSET excludes the latest run
+        listed_v1_only = self.mgr.list_factor_research_runs(
+            research_family_id="fam-atomic", limit=1, offset=1
+        )
+        self.assertEqual([r["run_id"] for r in listed_v1_only], ["fr-atom-1"])
+        self.assertEqual(listed_v1_only[0]["latest_family_correction_version"], 2)
+        self.assertFalse(listed_v1_only[0]["family_correction_is_latest"])
+
+        # Cross-market family: filtering market="US" still sees TW v3 as latest
+        r3_tw = self._make_factor_research_row(
+            "fr-atom-3",
+            research_family_id="fam-atomic",
+            family_correction_version=1,
+            market="TW",
+            trials_tested=1,
+            family_trials_tested=1,
+            run_pvalues=[{"trial_key": "mom|h=10", "p_value": 0.15}],
+            created_at="2026-10-03T10:00:00Z",
+        )
+        r3_tw["summary"] = {"status": "ok", "trials": {"mom|h=10": {"p_value": 0.15}}}
+        self.mgr.save_factor_research_run_with_family_fdr(r3_tw)
+        us_filtered = self.mgr.list_factor_research_runs(market="US", research_family_id="fam-atomic")
+        self.assertEqual(len(us_filtered), 2)
+        for item in us_filtered:
+            self.assertEqual(item["latest_family_correction_version"], 3)
+            self.assertFalse(item["family_correction_is_latest"])
+
+        # Attempting to move an existing run_id to a different research_family_id must fail
+        moved = self._make_factor_research_row(
+            "fr-atom-1",
+            research_family_id="fam-other-illegal",
+            family_correction_version=1,
+            trials_tested=1,
+            family_trials_tested=1,
+            run_pvalues=[{"trial_key": "mom|h=5", "p_value": 0.01}],
+            created_at="2026-10-01T10:00:00Z",
+        )
+        moved["summary"] = {"status": "ok", "trials": {"mom|h=5": {"p_value": 0.01}}}
+        with self.assertRaisesRegex(ValueError, "cannot move existing run_id to a different research_family_id"):
+            self.mgr.save_factor_research_run_with_family_fdr(moved)
+
 
 if __name__ == "__main__":
     unittest.main()

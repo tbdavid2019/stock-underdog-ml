@@ -576,6 +576,7 @@ def _compute_data_snapshot_sha256(
     covariate_store: CovariateStore | None = None,
     forecast_store: ForecastStore | None = None,
     delistings: Mapping[str, Mapping[str, Any]] | None = None,
+    sector_map: Mapping[str, str] | None = None,
     db_mgr: DuckDBManager | None = None,
 ) -> str:
     """Compute deterministic SHA-256 over all PIT inputs consumed by the run."""
@@ -937,6 +938,8 @@ def _compute_data_snapshot_sha256(
         payload["fundamentals"] = fundamental_digest_items
     if black_swan_digest_items:
         payload["black_swan_events"] = black_swan_digest_items
+    if sector_map is not None:
+        payload["sector_map_sha256"] = compute_canonical_sha256(sector_map)
     if spec.signal_source == "multi_sleeve":
         payload["multi_sleeve_manifest"] = {
             "sleeves": [s.to_dict() for s in (spec.sleeves or ())],
@@ -955,6 +958,7 @@ def _load_market_data_bundle(
     *,
     covariate_store: CovariateStore | None = None,
     forecast_store: ForecastStore | None = None,
+    sector_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Load dual-track bars once for single runs, walk-forward folds, or sweeps."""
     sleeve_max_lb = 0
@@ -966,6 +970,9 @@ def _load_market_data_bundle(
                 if isinstance(v, int) and not isinstance(v, bool):
                     sleeve_max_lb = max(sleeve_max_lb, v)
     bm_win = spec.regime_allocator.benchmark_ma_window if spec.regime_allocator is not None else 0
+    need_beta_lookback = ("beta" in spec.neutralization_mode) or any(
+        "beta" in s.neutralization_mode for s in (spec.sleeves or ())
+    )
     lookback_bars = max(
         spec.cov_lookback_days,
         spec.momentum_lookback_days,
@@ -974,6 +981,7 @@ def _load_market_data_bundle(
         spec.atr_window,
         sleeve_max_lb,
         bm_win,
+        62 if need_beta_lookback else 20,
         20,
     )
     query_start_d = start_d - timedelta(days=lookback_bars * 3 + 45 + extra_lookback_days)
@@ -1059,6 +1067,7 @@ def _load_market_data_bundle(
         all_query_tickers=all_query_tickers,
         covariate_store=covariate_store,
         forecast_store=forecast_store,
+        sector_map=sector_map,
         db_mgr=db_mgr,
     )
 
@@ -1748,6 +1757,7 @@ def _execute_backtest_window(
     allowed_sessions: set[date] | None = None,
     masked_sessions: set[date] | None = None,
     sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
     cost_schedule: CostSchedule | None = None,
     delistings: Mapping[str, Mapping[str, Any]] | None = None,
     no_survivorship_bias: bool = False,
@@ -1779,6 +1789,7 @@ def _execute_backtest_window(
         db_mgr,
         covariate_store=covariate_store,
         forecast_store=forecast_store,
+        sector_map=sector_map,
     )
     bars_by_ticker: dict[str, list[dict[str, Any]]] = bundle["bars_by_ticker"]
     masked_set: set[date] = set(masked_sessions or ())
@@ -1803,6 +1814,7 @@ def _execute_backtest_window(
             covariate_store=covariate_store,
             forecast_store=forecast_store,
             delistings=delistings,
+            sector_map=sector_map,
             db_mgr=db_mgr,
         )
     )
@@ -1981,6 +1993,7 @@ def _execute_backtest_window(
 
     all_signal_sessions_clean = True
     all_signal_lookahead_verified = True
+    decision_sessions_with_signals = 0
     last_rebalance_idx = -spec.rebalance_every_n_days
 
     is_multi_sleeve = spec.signal_source == "multi_sleeve"
@@ -2097,13 +2110,47 @@ def _execute_backtest_window(
             pit_bar_sessions_checked += 1
 
             if tradable_tickers:
+                bm_pre_bars: list[dict[str, Any]] | None = None
+                if spec.benchmark_ticker:
+                    if spec.pit_mode != "live_pit" and spec.benchmark_ticker in bars_by_ticker:
+                        bm_pre_bars = _enrich_pre_decision_bars(
+                            bars_by_ticker[spec.benchmark_ticker],
+                            session_t,
+                            decision_utc,
+                            pit_mode=spec.pit_mode,
+                            stats=None,
+                        )
+                    elif spec.pit_mode == "live_pit" and session_vintage:
+                        bm_live_rows = db_mgr.query_backtest_daily_bars(
+                            market=spec.market,
+                            tickers=[spec.benchmark_ticker],
+                            start_date=prev_session - timedelta(days=365),
+                            end_date=prev_session,
+                            decision_at=decision_utc,
+                            mode="live_pit",
+                            vintage_id=session_vintage,
+                        )
+                        bm_pre_bars = _enrich_pre_decision_bars(
+                            bm_live_rows,
+                            session_t,
+                            decision_utc,
+                            pit_mode=spec.pit_mode,
+                            stats=None,
+                        )
+
                 sig_kwargs: dict[str, Any] = {
                     "decision_at": decision_dt,
                     "db_manager": db_mgr,
                     "covariate_store": covariate_store,
+                    "sector_map": sector_map,
+                    "sector_classification_vintage": sector_classification_vintage,
                 }
+                if bm_pre_bars is not None:
+                    sig_kwargs["benchmark_bars"] = bm_pre_bars
                 if spec.signal_source == "foundation_model":
                     sig_kwargs["forecast_store"] = forecast_store
+                    if spec.neutralization_mode != "none":
+                        sig_kwargs["bars_by_ticker"] = pre_bars_by_ticker
                 elif is_multi_sleeve:
                     t_idx = eval_date_to_idx[sig_date]
                     settlement_lookahead_verified = _settle_historical_sleeve_signals(
@@ -2130,14 +2177,6 @@ def _execute_backtest_window(
                     sig_kwargs["session_index"] = t_idx
                     sig_kwargs["settled_sleeve_ic_history"] = settled_sleeve_ic_history
                     sig_kwargs["prev_sleeve_weights"] = prev_sleeve_weights
-                    if spec.pit_mode != "live_pit" and spec.benchmark_ticker in bars_by_ticker:
-                        sig_kwargs["benchmark_bars"] = _enrich_pre_decision_bars(
-                            bars_by_ticker[spec.benchmark_ticker],
-                            session_t,
-                            decision_utc,
-                            pit_mode=spec.pit_mode,
-                            stats=None,
-                        )
                 else:
                     sig_kwargs["bars_by_ticker"] = pre_bars_by_ticker
 
@@ -2147,8 +2186,11 @@ def _execute_backtest_window(
                     tradable_tickers,
                     **sig_kwargs,
                 )
+                decision_sessions_with_signals += 1
                 signal_pit_rejected_count += int(sig_meta.get("pit_rejected_count") or 0)
                 signal_coverages.append(float(sig_meta.get("signal_coverage_ratio") or 0.0))
+                if not bool(sig_meta.get("no_lookahead_verified", True)):
+                    all_signal_lookahead_verified = False
 
                 if is_multi_sleeve:
                     t_idx = eval_date_to_idx[sig_date]
@@ -2190,8 +2232,6 @@ def _execute_backtest_window(
                     if is_sess_contaminated or held_contaminated_entering:
                         session_contaminated_for_exec[idx] = True
                         all_signal_sessions_clean = False
-                    if not bool(sig_meta.get("no_lookahead_verified", True)):
-                        all_signal_lookahead_verified = False
             else:
                 signals_by_ticker, black_swan_tickers, macro_exposure = {}, set(), 1.0
                 signal_coverages.append(0.0)
@@ -2669,6 +2709,17 @@ def _execute_backtest_window(
     else:
         no_pretraining_contamination = True
 
+    uses_sector_neutralization = (
+        "sector" in spec.neutralization_mode
+        or (
+            is_multi_sleeve
+            and any("sector" in str(s.neutralization_mode or "") for s in (spec.sleeves or ()))
+        )
+    )
+    if uses_sector_neutralization and decision_sessions_with_signals > 1:
+        # _execute_backtest_window accepts only a single static flat sector_map (no per-date PIT sector map).
+        all_signal_lookahead_verified = False
+
     total_pit_rejected = (
         int(pit_stats["pit_rejected_count"])
         + int(signal_pit_rejected_count)
@@ -2868,6 +2919,7 @@ def run_portfolio_backtest(
     trials_tested: int = 1,
     no_oos_parameter_selection: bool = True,
     sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
     cost_schedule: CostSchedule | None = None,
     delistings: Mapping[str, Mapping[str, Any]] | None = None,
     no_survivorship_bias: bool = False,
@@ -2899,6 +2951,7 @@ def run_portfolio_backtest(
         covariate_store=cov_store,
         forecast_store=f_store,
         sector_map=sector_map,
+        sector_classification_vintage=sector_classification_vintage,
         cost_schedule=cost_schedule,
         delistings=delistings,
         no_survivorship_bias=no_survivorship_bias,
@@ -2959,6 +3012,7 @@ def run_walk_forward_backtest(
     persist: bool = True,
     sweep_id: str | None = None,
     sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
     cost_schedule: CostSchedule | None = None,
     delistings: Mapping[str, Mapping[str, Any]] | None = None,
     no_survivorship_bias: bool = False,
@@ -3010,6 +3064,7 @@ def run_walk_forward_backtest(
         extra_lookback_days=max(max_cov, max_mom) * 3,
         covariate_store=cov_store,
         forecast_store=f_store,
+        sector_map=sector_map,
     )
     session_strs = [d.isoformat() for d in bundle["sessions"]]
     folds = walk_forward_windows(
@@ -3067,6 +3122,7 @@ def run_walk_forward_backtest(
                 allowed_sessions=None,
                 masked_sessions=masked_is_sessions,
                 sector_map=sector_map,
+                sector_classification_vintage=sector_classification_vintage,
                 cost_schedule=costs,
                 delistings=delistings,
                 no_survivorship_bias=no_survivorship_bias,
@@ -3117,6 +3173,7 @@ def run_walk_forward_backtest(
             data_bundle=bundle,
             allowed_sessions=test_set,
             sector_map=sector_map,
+            sector_classification_vintage=sector_classification_vintage,
             cost_schedule=costs,
             delistings=delistings,
             no_survivorship_bias=no_survivorship_bias,
@@ -3302,6 +3359,7 @@ def run_parameter_stability_grid(
     persist: bool = True,
     sweep_id: str | None = None,
     sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
     cost_schedule: CostSchedule | None = None,
     delistings: Mapping[str, Mapping[str, Any]] | None = None,
     no_survivorship_bias: bool = False,
@@ -3339,6 +3397,7 @@ def run_parameter_stability_grid(
         extra_lookback_days=extra_lb,
         covariate_store=cov_store,
         forecast_store=f_store,
+        sector_map=sector_map,
     )
     parent_id = _validate_run_id(run_id, "grid")
     resolved_sweep_id = sweep_id or f"sweep_{parent_id}"
@@ -3359,6 +3418,7 @@ def run_parameter_stability_grid(
             forecast_store=f_store,
             data_bundle=bundle,
             sector_map=sector_map,
+            sector_classification_vintage=sector_classification_vintage,
             cost_schedule=costs,
             delistings=delistings,
             no_survivorship_bias=no_survivorship_bias,
@@ -3480,6 +3540,7 @@ def run_capacity_sweep(
     persist: bool = True,
     sweep_id: str | None = None,
     sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
     cost_schedule: CostSchedule | None = None,
     delistings: Mapping[str, Mapping[str, Any]] | None = None,
     no_survivorship_bias: bool = False,
@@ -3514,6 +3575,7 @@ def run_capacity_sweep(
         db_mgr,
         covariate_store=cov_store,
         forecast_store=f_store,
+        sector_map=sector_map,
     )
     parent_id = _validate_run_id(run_id, "cap")
     resolved_sweep_id = sweep_id or f"cap_sweep_{parent_id}"
@@ -3534,6 +3596,7 @@ def run_capacity_sweep(
             forecast_store=f_store,
             data_bundle=bundle,
             sector_map=sector_map,
+            sector_classification_vintage=sector_classification_vintage,
             cost_schedule=costs,
             delistings=delistings,
             no_survivorship_bias=no_survivorship_bias,
@@ -3621,6 +3684,7 @@ def run_arena_comparison(
     persist: bool = True,
     sweep_id: str | None = None,
     sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
     cost_schedule: CostSchedule | None = None,
     delistings: Mapping[str, Mapping[str, Any]] | None = None,
     no_survivorship_bias: bool = False,
@@ -3662,6 +3726,7 @@ def run_arena_comparison(
         extra_lookback_days=extra_lb,
         covariate_store=cov_store,
         forecast_store=f_store,
+        sector_map=sector_map,
     )
     common_sessions = bundle["sessions"]
     common_start = common_sessions[0].isoformat() if common_sessions else start_d.isoformat()
@@ -3687,6 +3752,7 @@ def run_arena_comparison(
             forecast_store=f_store,
             data_bundle=bundle,
             sector_map=sector_map,
+            sector_classification_vintage=sector_classification_vintage,
             cost_schedule=costs,
             delistings=delistings,
             no_survivorship_bias=no_survivorship_bias,

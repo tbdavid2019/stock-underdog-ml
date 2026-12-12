@@ -1982,6 +1982,146 @@ class TestPortfolioBacktest(unittest.TestCase):
         )
         self.assertEqual(rf_bt["summary"]["disclosures"]["rf_fallback_count"], 5)
 
+        # Changing sector_map changes data_snapshot_sha256 via sector_map_sha256
+        smap_a = {tk: "TECH" for tk in tickers}
+        smap_b = {tk: ("FIN" if tk == tickers[0] else "TECH") for tk in tickers}
+        bt_s1 = run_portfolio_backtest(
+            rf_spec,
+            tickers=tickers,
+            start_date=days[25],
+            end_date=days[55],
+            db_path=self.db_path,
+            db_manager=self.db,
+            covariate_store=cov_store,
+            sector_map=smap_a,
+            persist=False,
+        )
+        bt_s2 = run_portfolio_backtest(
+            rf_spec,
+            tickers=tickers,
+            start_date=days[25],
+            end_date=days[55],
+            db_path=self.db_path,
+            db_manager=self.db,
+            covariate_store=cov_store,
+            sector_map=smap_b,
+            persist=False,
+        )
+        self.assertNotEqual(rf_bt["data_snapshot_sha256"], bt_s1["data_snapshot_sha256"])
+        self.assertNotEqual(bt_s1["data_snapshot_sha256"], bt_s2["data_snapshot_sha256"])
+
+    def test_multi_date_flat_sector_map_forces_no_lookahead_verified_false(self):
+        days = _trading_days(date(2025, 1, 2), 35, "US")
+        start_d, end_d = days[22], days[-1]
+        tickers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
+        vintage = "v-sector-multi"
+
+        rows = []
+        for i, d in enumerate(days):
+            for tk_idx, tk in enumerate(tickers):
+                px = 100.0 + i * (0.5 - 0.08 * tk_idx)
+                rows.append(
+                    _make_bar(
+                        market="US",
+                        ticker=tk,
+                        bar_date=d,
+                        vintage_id=vintage,
+                        raw_open=px,
+                        raw_high=px * 1.01,
+                        raw_low=px * 0.99,
+                        raw_close=px,
+                        adj_close=px,
+                    )
+                )
+            rows.append(
+                _make_bar(
+                    market="US",
+                    ticker="SPY",
+                    bar_date=d,
+                    vintage_id=vintage,
+                    raw_open=400.0 + i * 0.1,
+                    raw_high=401.0 + i * 0.1,
+                    raw_low=399.0 + i * 0.1,
+                    raw_close=400.0 + i * 0.1,
+                    adj_close=400.0 + i * 0.1,
+                )
+            )
+        self.db.append_backtest_daily_bars(rows)
+
+        sector_map = {
+            "AAA": "TECH",
+            "BBB": "TECH",
+            "CCC": "TECH",
+            "DDD": "FIN",
+            "EEE": "FIN",
+            "FFF": "FIN",
+        }
+
+        spec_sector = StrategySpec(
+            strategy_name="us_sector_neut_multi",
+            market="US",
+            currency="USD",
+            benchmark_ticker="SPY",
+            cost_schedule_version="us-equity-v1",
+            top_k=2,
+            max_single_weight=0.50,
+            max_total_weight=0.80,
+            max_sector_weight=0.80,
+            use_macro_regime_gate=False,
+            use_black_swan_filter=False,
+            capacity_mode="adv_proxy",
+            adv_participation_rate=0.05,
+            max_adv_participation=0.05,
+            neutralization_mode="sector",
+            vintage_id=vintage,
+        )
+        res_sector = run_portfolio_backtest(
+            spec_sector,
+            tickers=tickers,
+            start_date=start_d,
+            end_date=end_d,
+            db_path=self.db_path,
+            db_manager=self.db,
+            sector_map=sector_map,
+            sector_classification_vintage="pit_versioned",
+            persist=False,
+        )
+        self.assertFalse(res_sector["no_lookahead_verified"])
+        self.assertFalse(res_sector["anti_cheating_flags"]["no_lookahead_verified"])
+
+        # Same flat sector_map without sector neutralization remains lookahead-verified
+        spec_none = StrategySpec(
+            strategy_name="us_no_neut_multi",
+            market="US",
+            currency="USD",
+            benchmark_ticker="SPY",
+            cost_schedule_version="us-equity-v1",
+            top_k=2,
+            max_single_weight=0.50,
+            max_total_weight=0.80,
+            max_sector_weight=0.80,
+            use_macro_regime_gate=False,
+            use_black_swan_filter=False,
+            capacity_mode="adv_proxy",
+            adv_participation_rate=0.05,
+            max_adv_participation=0.05,
+            neutralization_mode="none",
+            vintage_id=vintage,
+        )
+        res_none = run_portfolio_backtest(
+            spec_none,
+            tickers=tickers,
+            start_date=start_d,
+            end_date=end_d,
+            db_path=self.db_path,
+            db_manager=self.db,
+            sector_map=sector_map,
+            sector_classification_vintage="pit_versioned",
+            persist=False,
+        )
+        self.assertTrue(res_none["no_lookahead_verified"])
+        self.assertTrue(res_none["anti_cheating_flags"]["no_lookahead_verified"])
+
     @staticmethod
     def _reject_nan(token: str):
         raise ValueError(f"Invalid non-finite JSON token: {token}")

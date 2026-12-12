@@ -659,3 +659,142 @@ def adjust_multiple_testing(p_values: Sequence[Optional[float]]) -> Dict[str, An
     }
     json.dumps(res, allow_nan=False)
     return res
+
+
+def compute_mean_hac_tstat(
+    series: Sequence[float],
+    max_lag: int = 0,
+    *,
+    session_indices: Sequence[int] | None = None,
+) -> Dict[str, Any]:
+    """計算單樣本均值之 Newey-West Bartlett 核 HAC t-stat 與雙尾常態 p-value (純 NumPy)。
+
+    強制最小樣本門檻 ``N >= max(30, max_lag + 3)`` 與嚴格有限浮點數檢查，
+    不足樣本或零變異時依規範 fail-closed 回傳且確保 ``json.dumps(..., allow_nan=False)``。
+    當提供 ``session_indices``（與 ``series`` 等長且嚴格遞增的交易日整數索引）時，
+    自共變異數 lag k 依實際交易日距離 ``session_indices[j] - session_indices[i] == k`` 配對計算。
+    """
+    if isinstance(max_lag, bool) or not isinstance(max_lag, int) or max_lag < 0:
+        raise ValueError("max_lag must be an integer >= 0")
+
+    arr, ok = _validate_finite_array(series)
+    if not ok or arr is None:
+        raise ValueError("series must be a sequence of finite numeric values")
+
+    n = len(arr)
+    idx_list: Optional[List[int]] = None
+    if session_indices is not None:
+        if isinstance(session_indices, (str, bytes)):
+            raise ValueError("session_indices must be a sequence of strictly increasing integers")
+        raw_indices = list(session_indices)
+        if len(raw_indices) != n:
+            raise ValueError("session_indices must have the same length as series")
+        idx_list = []
+        for idx_val in raw_indices:
+            if isinstance(idx_val, bool) or not isinstance(idx_val, (int, np.integer)):
+                raise ValueError("session_indices must contain only integers")
+            int_val = int(idx_val)
+            if idx_list and int_val <= idx_list[-1]:
+                raise ValueError("session_indices must be strictly increasing")
+            idx_list.append(int_val)
+
+    min_required = max(30, max_lag + 3)
+    mean_val: Optional[float] = float(np.mean(arr)) if n > 0 else None
+    if n >= 2:
+        std_val: Optional[float] = float(np.std(arr, ddof=1))
+    elif n == 1:
+        std_val = 0.0
+    else:
+        std_val = None
+
+    if n < min_required:
+        res: Dict[str, Any] = {
+            "status": "insufficient_samples",
+            "n_obs": n,
+            "max_lag": max_lag,
+            "min_samples_required": min_required,
+            "mean": mean_val,
+            "std": std_val,
+            "se_hac": None,
+            "t_stat": None,
+            "p_value": None,
+            "is_statistically_significant": False,
+        }
+        json.dumps(res, allow_nan=False)
+        return res
+
+    if std_val is None or std_val <= _EPS:
+        res = {
+            "status": "degenerate_zero_variance",
+            "n_obs": n,
+            "max_lag": max_lag,
+            "min_samples_required": min_required,
+            "mean": mean_val,
+            "std": std_val,
+            "se_hac": 0.0,
+            "t_stat": None,
+            "p_value": 1.0,
+            "is_statistically_significant": False,
+        }
+        json.dumps(res, allow_nan=False)
+        return res
+
+    assert mean_val is not None
+    u = arr - mean_val
+    omega = float(np.dot(u, u))
+    if idx_list is None:
+        for lag in range(1, max_lag + 1):
+            weight = 1.0 - float(lag) / float(max_lag + 1)
+            gamma_l = float(np.dot(u[lag:], u[:-lag]))
+            omega += 2.0 * weight * gamma_l
+    else:
+        pos_by_session = {s: pos for pos, s in enumerate(idx_list)}
+        for lag in range(1, max_lag + 1):
+            weight = 1.0 - float(lag) / float(max_lag + 1)
+            gamma_sum = 0.0
+            for i, s_i in enumerate(idx_list):
+                j = pos_by_session.get(s_i + lag)
+                if j is not None:
+                    gamma_sum += float(u[i] * u[j])
+            omega += 2.0 * weight * gamma_sum
+
+    var_mean_hac = omega / float(n * n)
+    if not math.isfinite(var_mean_hac) or var_mean_hac < -1e-24:
+        status = "hac_unavailable"
+        se_hac: Optional[float] = None
+        t_stat: Optional[float] = None
+        p_value: Optional[float] = None
+        is_sig = False
+    elif var_mean_hac <= 1e-24:
+        se_hac = 0.0
+        if abs(mean_val) <= _EPS:
+            status = "ok"
+            t_stat = 0.0
+            p_value = 1.0
+            is_sig = False
+        else:
+            status = "hac_unavailable"
+            t_stat = None
+            p_value = None
+            is_sig = False
+    else:
+        se_hac = float(math.sqrt(var_mean_hac))
+        t_stat = float(mean_val / se_hac)
+        p_value = float(min(1.0, max(0.0, math.erfc(abs(t_stat) / math.sqrt(2.0)))))
+        status = "ok"
+        is_sig = bool(p_value < 0.05)
+
+    res = {
+        "status": status,
+        "n_obs": n,
+        "max_lag": max_lag,
+        "min_samples_required": min_required,
+        "mean": mean_val,
+        "std": std_val,
+        "se_hac": se_hac,
+        "t_stat": t_stat,
+        "p_value": p_value,
+        "is_statistically_significant": is_sig,
+    }
+    json.dumps(res, allow_nan=False)
+    return res

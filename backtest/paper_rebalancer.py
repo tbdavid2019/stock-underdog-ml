@@ -1195,6 +1195,7 @@ def run_paper_rebalance(
     execution_session: date | datetime | str | None = None,
     tickers: Sequence[str] | None = None,
     sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
     cost_schedule: CostSchedule | None = None,
     manual_kill_switch_reset: bool = False,
     manual_reset_by: str | None = None,
@@ -1363,6 +1364,9 @@ def run_paper_rebalance(
         if spec.regime_allocator is not None:
             sleeve_windows.append(spec.regime_allocator.benchmark_ma_window)
 
+        need_beta_lookback = ("beta" in spec.neutralization_mode) or any(
+            "beta" in s.neutralization_mode for s in (spec.sleeves or ())
+        )
         lookback_days = (
             max(
                 spec.cov_lookback_days,
@@ -1370,6 +1374,7 @@ def run_paper_rebalance(
                 spec.ma_trend_window,
                 spec.vol_window,
                 spec.atr_window,
+                62 if need_beta_lookback else 20,
                 20,
                 *sleeve_windows,
             )
@@ -1409,6 +1414,32 @@ def run_paper_rebalance(
         for tk in pre_bars_by_ticker:
             _enrich_cumulative_split_factors(pre_bars_by_ticker[tk])
 
+        pre_benchmark_bars: list[dict[str, Any]] = []
+        if spec.benchmark_ticker:
+            if spec.benchmark_ticker in pre_bars_by_ticker and pre_bars_by_ticker[spec.benchmark_ticker]:
+                pre_benchmark_bars = list(pre_bars_by_ticker[spec.benchmark_ticker])
+            elif not (spec.pit_mode == "live_pit" and not resolved_vintage_id):
+                try:
+                    raw_bm_rows = db_mgr.query_backtest_daily_bars(
+                        market=spec.market,
+                        tickers=[spec.benchmark_ticker],
+                        start_date=start_d,
+                        end_date=decision_d,
+                        decision_at=decision_utc,
+                        mode=spec.pit_mode,
+                        vintage_id=resolved_vintage_id,
+                    )
+                except duckdb.CatalogException:
+                    raw_bm_rows = []
+                bm_vintages = {str(r["vintage_id"]) for r in raw_bm_rows if r.get("vintage_id")}
+                if len(bm_vintages) > 1 or (
+                    resolved_vintage_id and bm_vintages and bm_vintages != {resolved_vintage_id}
+                ):
+                    raise ValueError(
+                        f"inconsistent vintages in pre-decision benchmark bars: expected {resolved_vintage_id!r}, got {sorted(bm_vintages)}"
+                    )
+                pre_benchmark_bars = [_normalize_bar_fields(r, spec.market) for r in raw_bm_rows]
+
         anchor_d, rebal_flag = _resolve_rebalance_anchor_and_flag(
             db_path, clean_id, spec, decision_d, is_rebalance_day
         )
@@ -1426,6 +1457,9 @@ def run_paper_rebalance(
             "decision_at": decision_at,
             "db_manager": db_mgr,
             "covariate_store": cov_store,
+            "sector_map": sector_map,
+            "sector_classification_vintage": sector_classification_vintage,
+            "benchmark_bars": pre_benchmark_bars,
         }
         multi_sleeve_prev_weights: dict[str, float] | None = None
         if spec.signal_source == "factor_composite":
@@ -1471,6 +1505,8 @@ def run_paper_rebalance(
             sig_kwargs["prev_sleeve_weights"] = multi_sleeve_prev_weights
         else:
             sig_kwargs["db_path"] = path_str
+            if spec.neutralization_mode != "none":
+                sig_kwargs["bars_by_ticker"] = pre_bars_by_ticker
         signals_by_ticker, black_swan_tickers, macro_exposure, signal_meta = generate_signals(
             sig_spec,
             decision_d,
@@ -1723,6 +1759,9 @@ def run_paper_rebalance(
             else None
         )
 
+        sector_map_sha256 = (
+            compute_canonical_sha256(sector_map) if sector_map is not None else None
+        )
         intent_id = _deterministic_intent_id(clean_id, decision_iso, spec.config_sha256)
         planned = {
             "intent_id": intent_id,
@@ -1734,6 +1773,7 @@ def run_paper_rebalance(
             "config_sha256": spec.config_sha256,
             "vintage_id": resolved_vintage_id,
             "cost_schedule_version": costs.version,
+            "sector_map_sha256": sector_map_sha256,
             "valuation_as_of": valuation_as_of_iso,
             "equity_pre_decision": float(plan["equity_pre_decision"]),
             "cash_pre_decision": float(plan["cash_pre_decision"]),
@@ -1936,6 +1976,7 @@ def run_paper_rebalance(
         "execution_session": exec_iso,
         "vintage_id": planned.get("vintage_id"),
         "cost_schedule_version": planned.get("cost_schedule_version"),
+        "sector_map_sha256": planned.get("sector_map_sha256"),
         "status": "completed",
         "reused_intent": intent_row is not None,
         "orders_total": len(executions),
@@ -1952,8 +1993,9 @@ def run_paper_rebalance(
         "position_risk_states": position_risk_with_holding,
         "snapshot": snapshot,
     }
+    sig_meta = planned.get("signal_metadata") or {}
+    out["no_lookahead_verified"] = bool(sig_meta.get("no_lookahead_verified", True))
     if spec.signal_source == "multi_sleeve":
-        sig_meta = planned.get("signal_metadata") or {}
         out["sleeve_weights"] = dict(sig_meta.get("sleeve_weights") or {})
         out["regime_info"] = dict(sig_meta.get("regime_info") or {})
     return out

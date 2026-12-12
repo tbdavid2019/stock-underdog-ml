@@ -30,6 +30,7 @@ import duckdb
 import numpy as np
 
 from backtest.exit_rules import ExitPolicy, apply_exit_policy_to_risk_policy
+from backtest.factor_lab import estimate_rolling_market_beta, neutralize_factor_cross_section
 from backtest.regime_allocator import (
     AlphaSleeveSpec,
     RegimeAllocatorSpec,
@@ -62,6 +63,8 @@ _SUPPORTED_SIGNAL_SOURCES = ("factor_composite", "foundation_model", "multi_slee
 _SUPPORTED_MISSING_POLICIES = ("exclude", "reweight_available")
 _SUPPORTED_PIT_MODES = ("replay_vintage_id", "live_pit")
 _SUPPORTED_CAPACITY_MODES = ("strict_open_volume", "adv_proxy")
+_SUPPORTED_NEUTRALIZATION_MODES = ("none", "sector", "beta", "sector_beta")
+_PIT_VERIFIED_SECTOR_VINTAGES: frozenset[str] = frozenset({"pit_versioned"})
 
 _MODEL_ALIASES: dict[str, str] = {
     "moirai": "moirai",
@@ -330,6 +333,7 @@ class StrategySpec:
     # Optional multi-sleeve & PIT regime allocator configuration
     sleeves: tuple[AlphaSleeveSpec, ...] | None = None
     regime_allocator: RegimeAllocatorSpec | None = None
+    neutralization_mode: str = "none"
 
     def __post_init__(self) -> None:
         if not str(self.strategy_name or "").strip():
@@ -358,6 +362,8 @@ class StrategySpec:
             raise ValueError(f"unsupported pit_mode: {self.pit_mode!r}")
         if self.capacity_mode not in _SUPPORTED_CAPACITY_MODES:
             raise ValueError(f"unsupported capacity_mode: {self.capacity_mode!r}")
+        if self.neutralization_mode not in _SUPPORTED_NEUTRALIZATION_MODES:
+            raise ValueError(f"unsupported neutralization_mode: {self.neutralization_mode!r}")
 
         if not str(self.cost_schedule_version or "").strip():
             raise ValueError("cost_schedule_version must not be empty")
@@ -509,6 +515,8 @@ class StrategySpec:
         for f in fields(self):
             if f.name in ("sleeves", "regime_allocator"):
                 continue
+            if f.name == "neutralization_mode" and self.neutralization_mode == "none":
+                continue
             raw[f.name] = getattr(self, f.name)
         if self.sleeves is not None:
             raw["sleeves"] = [s.to_dict() for s in self.sleeves]
@@ -526,6 +534,8 @@ class StrategySpec:
         if unknown:
             raise ValueError(f"unknown StrategySpec keys: {sorted(unknown)}")
         kwargs: dict[str, Any] = dict(data)
+        if "neutralization_mode" in kwargs and kwargs["neutralization_mode"] is None:
+            kwargs["neutralization_mode"] = "none"
         if "sleeves" in kwargs and kwargs["sleeves"] is not None:
             raw_sleeves = kwargs["sleeves"]
             if not isinstance(raw_sleeves, (list, tuple)):
@@ -1713,6 +1723,127 @@ def _load_pit_market_inputs(
     return filtered_bars, raw_inst_map, raw_fund_map, black_swan_set, loaded_benchmark_bars, pit_stats
 
 
+def _resolve_sector_classification_vintage(sector_classification_vintage: str | None) -> str:
+    text = str(sector_classification_vintage).strip() if sector_classification_vintage is not None else ""
+    return text if text else "current_static_snapshot"
+
+
+def _filter_benchmark_bars_pit(
+    raw_bars: Sequence[Mapping[str, Any]],
+    session_d: date,
+    decision_utc: datetime,
+    pit_mode: str = "live_pit",
+    *,
+    allow_backfill_replay: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    by_date: dict[date, tuple[tuple[datetime, datetime, str], dict[str, Any]]] = {}
+    min_utc = datetime.min.replace(tzinfo=timezone.utc)
+    for row in raw_bars:
+        try:
+            bar_d = _parse_date(row["date"], "benchmark_bar.date")
+        except (KeyError, TypeError, ValueError):
+            continue
+        if bar_d > session_d:
+            continue
+        avail_raw = row.get("available_at")
+        if avail_raw is None:
+            continue
+        try:
+            avail_utc = _require_aware_datetime(avail_raw, "benchmark_bar.available_at").astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        if avail_utc > decision_utc:
+            continue
+        ingest_raw = row.get("ingested_at")
+        if pit_mode == "live_pit":
+            if ingest_raw is None:
+                continue
+            try:
+                ingest_utc = _require_aware_datetime(ingest_raw, "benchmark_bar.ingested_at").astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                continue
+            if ingest_utc > decision_utc:
+                continue
+        else:
+            if ingest_raw is not None:
+                try:
+                    ingest_utc = _require_aware_datetime(ingest_raw, "benchmark_bar.ingested_at").astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+                if ingest_utc > decision_utc and not allow_backfill_replay:
+                    continue
+            else:
+                ingest_utc = min_utc
+        adj_c = _finite_float(row.get("adj_close"))
+        if adj_c is None or adj_c <= 0.0:
+            continue
+        vintage_str = str(row.get("vintage_id") or "")
+        dedup_key = (avail_utc, ingest_utc, vintage_str)
+        existing = by_date.get(bar_d)
+        if existing is None or dedup_key > existing[0]:
+            normalized = {
+                **dict(row),
+                "date": bar_d,
+                "adj_close": adj_c,
+                "available_at": avail_utc,
+            }
+            if ingest_raw is not None:
+                normalized["ingested_at"] = ingest_utc
+            by_date[bar_d] = (dedup_key, normalized)
+
+    bars_out = [by_date[d][1] for d in sorted(by_date)]
+    lookahead_clean = True
+    if pit_mode != "live_pit" and allow_backfill_replay:
+        for bar in bars_out:
+            ing = bar.get("ingested_at")
+            if ing is not None and ing > decision_utc:
+                lookahead_clean = False
+                break
+    return bars_out, lookahead_clean
+
+
+def _compute_beta_map_for_tickers(
+    tickers: Sequence[str],
+    filtered_bars: Mapping[str, Sequence[Mapping[str, Any]]],
+    benchmark_bars: Sequence[Mapping[str, Any]],
+    session_d: date,
+    *,
+    excluded_tickers: Iterable[str] = (),
+    window: int = 60,
+    min_obs: int = 30,
+    decision_at: datetime | None = None,
+    pit_mode: str = "live_pit",
+    lookahead_flag_out: list[bool] | None = None,
+    allow_backfill_replay: bool = False,
+) -> dict[str, float | None]:
+    excluded_set = {str(tk).strip().upper() for tk in excluded_tickers if str(tk).strip()}
+    betas: dict[str, float | None] = {}
+    if not benchmark_bars:
+        for tk in tickers:
+            if tk not in excluded_set:
+                betas[tk] = None
+        return betas
+    for tk in tickers:
+        if tk in excluded_set:
+            continue
+        betas[tk] = estimate_rolling_market_beta(
+            filtered_bars.get(tk, ()),
+            benchmark_bars,
+            session_d,
+            window=window,
+            min_obs=min_obs,
+            decision_at=decision_at,
+            pit_mode=pit_mode,
+            lookahead_flag_out=lookahead_flag_out,
+            allow_backfill_replay=allow_backfill_replay,
+        )
+    return betas
+
+
+def _strip_neutralization_scores(neut_res: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in neut_res.items() if k != "scores"}
+
+
 def generate_factor_signals(
     spec: StrategySpec,
     session_date: date | datetime | str,
@@ -1729,6 +1860,10 @@ def generate_factor_signals(
     macro_exposure_override: float | None = None,
     max_bar_staleness_sessions: int | None = 5,
     strict_pit: bool = True,
+    sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
+    benchmark_bars: Sequence[Mapping[str, Any]] | None = None,
+    allow_backfill_replay: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], set[str], float, dict[str, Any]]:
     """Compute PIT-verified cross-sectional factor signals for `session_date`.
 
@@ -1744,15 +1879,25 @@ def generate_factor_signals(
     decision_utc = decision_dt.astimezone(timezone.utc)
     clean_tickers = list(dict.fromkeys(str(t).strip().upper() for t in tickers if str(t).strip()))
 
+    need_beta = "beta" in spec.neutralization_mode
+    need_sector = "sector" in spec.neutralization_mode
+    resolved_sector_vintage = _resolve_sector_classification_vintage(sector_classification_vintage)
+
     max_bars_needed = max(
         spec.momentum_lookback_days + 1,
         spec.ma_trend_window,
         spec.vol_window + 1,
+        62 if need_beta else 20,
         20,
     )
     start_d = session_d - timedelta(days=max_bars_needed * 3 + 30)
+    bm_start_d = (
+        session_d - timedelta(days=max(62, spec.cov_lookback_days) * 3 + 30)
+        if (need_beta and benchmark_bars is None)
+        else None
+    )
 
-    filtered_bars, raw_inst_map, raw_fund_map, black_swan_set, _, pit_stats = _load_pit_market_inputs(
+    filtered_bars, raw_inst_map, raw_fund_map, black_swan_set, loaded_bm_bars, pit_stats = _load_pit_market_inputs(
         spec,
         clean_tickers,
         start_d,
@@ -1767,6 +1912,7 @@ def generate_factor_signals(
         fundamentals_by_ticker=fundamentals_by_ticker,
         black_swan_tickers=black_swan_tickers,
         strict_pit=strict_pit,
+        benchmark_start_d=bm_start_d,
     )
 
     # 5. Macro regime exposure gate
@@ -1799,6 +1945,11 @@ def generate_factor_signals(
                 for fname in raw_factors:
                     raw_factors[fname][tk] = None
                 continue
+        if spec.neutralization_mode != "none" and tk in black_swan_set:
+            # Stage 1 pre-signal hard exclusion before factor standardization & neutralization
+            for fname in raw_factors:
+                raw_factors[fname][tk] = None
+            continue
         closes = [b["adj_close"] for b in bars]
 
         raw_factors["momentum"][tk] = _compute_raw_momentum(closes, spec.momentum_lookback_days)
@@ -1883,6 +2034,67 @@ def generate_factor_signals(
     else:
         excluded_tickers = list(clean_tickers)
 
+    beta_lookahead_ok = True
+    neut_diag: dict[str, Any] | None = None
+    if spec.neutralization_mode != "none":
+        hard_excluded = black_swan_set | set(stale_tickers)
+        beta_map: dict[str, float | None] | None = None
+        if need_beta:
+            raw_bm = list(benchmark_bars) if benchmark_bars is not None else loaded_bm_bars
+            pit_bm, bm_lookahead_clean = _filter_benchmark_bars_pit(
+                raw_bm,
+                session_d,
+                decision_utc,
+                spec.pit_mode,
+                allow_backfill_replay=allow_backfill_replay,
+            )
+            beta_flags: list[bool] = []
+            beta_map = _compute_beta_map_for_tickers(
+                clean_tickers,
+                filtered_bars,
+                pit_bm,
+                session_d,
+                excluded_tickers=hard_excluded,
+                decision_at=decision_utc,
+                pit_mode=spec.pit_mode,
+                lookahead_flag_out=beta_flags,
+                allow_backfill_replay=allow_backfill_replay,
+            )
+            if (not bm_lookahead_clean) or (False in beta_flags):
+                beta_lookahead_ok = False
+        raw_composite = {
+            tk: (signals_by_ticker[tk]["z_score"] if tk in signals_by_ticker else None)
+            for tk in clean_tickers
+            if tk in signals_by_ticker or tk in hard_excluded
+        }
+        neut_res = neutralize_factor_cross_section(
+            raw_composite,
+            mode=spec.neutralization_mode,
+            sector_map=sector_map,
+            beta_map=beta_map,
+            excluded_tickers=hard_excluded,
+        )
+        neut_diag = _strip_neutralization_scores(neut_res)
+        if neut_res["status"] == "ok":
+            neut_scores = neut_res["scores"]
+            updated_signals: dict[str, dict[str, Any]] = {}
+            for tk, z_neut in neut_scores.items():
+                entry = dict(signals_by_ticker[tk])
+                z_val = float(z_neut)
+                entry["pre_neutralization_z_score"] = float(entry["z_score"])
+                entry["z_score"] = z_val
+                entry["mu_daily"] = float(max(-0.02, min(0.02, z_val * spec.daily_vol_scale)))
+                updated_signals[tk] = entry
+            signals_by_ticker = updated_signals
+        else:
+            # Fail-closed: invalid/non-orthogonal neutralization emits zero signals
+            signals_by_ticker = {}
+        excluded_tickers = [tk for tk in clean_tickers if tk not in signals_by_ticker]
+
+    no_lookahead_verified = (
+        (not need_sector or resolved_sector_vintage in _PIT_VERIFIED_SECTOR_VINTAGES)
+        and beta_lookahead_ok
+    )
     coverage = float(len(signals_by_ticker) / len(clean_tickers)) if clean_tickers else 0.0
     metadata: dict[str, Any] = {
         "signal_source": "factor_composite",
@@ -1902,7 +2114,12 @@ def generate_factor_signals(
         "macro_gate": macro_gate_meta,
         "active_factors": active_factors,
         "factor_stats": factor_stats,
+        "neutralization_mode": spec.neutralization_mode,
+        "sector_classification_vintage": resolved_sector_vintage if need_sector else "not_applicable",
+        "no_lookahead_verified": no_lookahead_verified,
     }
+    if neut_diag is not None:
+        metadata["neutralization"] = neut_diag
     return signals_by_ticker, black_swan_set, macro_exposure, metadata
 
 
@@ -1919,6 +2136,11 @@ def generate_foundation_signals(
     con: Any | None = None,
     black_swan_tickers: Iterable[str] | None = None,
     macro_exposure_override: float | None = None,
+    sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
+    benchmark_bars: Sequence[Mapping[str, Any]] | None = None,
+    bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    allow_backfill_replay: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], set[str], float, dict[str, Any]]:
     """Load strictly PIT-visible immutable `forecast_records` and calibrate to `mu_daily`.
 
@@ -1946,118 +2168,237 @@ def generate_foundation_signals(
     if store is not None:
         rows = store.query_records(as_of=decision_utc.isoformat(), strict_tz=True)
 
+    need_beta = "beta" in spec.neutralization_mode
+    need_sector = "sector" in spec.neutralization_mode
+    resolved_sector_vintage = _resolve_sector_classification_vintage(sector_classification_vintage)
+
     managed_ctx = None
+    managed_db_con = None
     active_con = con
-    if active_con is None and db_manager is not None and getattr(db_manager, "enabled", True):
-        managed_ctx = db_manager._get_connection(read_only=True)
-        active_con = managed_ctx.__enter__()
+    if active_con is None and (spec.use_black_swan_filter or need_beta):
+        if db_manager is not None and getattr(db_manager, "enabled", True):
+            managed_ctx = db_manager._get_connection(read_only=True)
+            active_con = managed_ctx.__enter__()
+        elif db_manager is None and db_path is not None and str(db_path) != ":memory:" and Path(db_path).exists():
+            managed_db_con = duckdb.connect(str(db_path), read_only=True)
+            active_con = managed_db_con
+
     try:
         black_swan_set = _collect_black_swans(spec, clean_tickers, decision_utc, active_con, black_swan_tickers)
+        if not need_beta:
+            if managed_ctx is not None:
+                managed_ctx.__exit__(None, None, None)
+                managed_ctx = None
+                active_con = con
+            if managed_db_con is not None:
+                managed_db_con.close()
+                managed_db_con = None
+                active_con = con
+
+        if macro_exposure_override is not None:
+            exp_val = _finite_float(macro_exposure_override)
+            if exp_val is None or not 0.0 <= exp_val <= 1.0:
+                raise ValueError("macro_exposure_override must be finite and in [0, 1]")
+            macro_exposure = float(exp_val)
+            macro_gate_meta: dict[str, Any] = {"enabled": spec.use_macro_regime_gate, "override": True, "macro_exposure": macro_exposure}
+        else:
+            macro_exposure, macro_gate_meta = _evaluate_macro_regime_gate(
+                spec, session_d, decision_utc, covariate_store
+            )
+
+        contaminated = is_pretraining_contaminated(session_d, spec.model_weight_cutoff_date)
+        spec_model_norm = normalize_model_name(spec.model_name)
+
+        best_by_ticker: dict[str, tuple[tuple[datetime, date, str], dict[str, Any]]] = {}
+        pit_rejected_count = 0
+        for entry in rows:
+            f = entry.get("forecast")
+            if not isinstance(f, Mapping):
+                continue
+            tk = str(f.get("ticker") or "").strip().upper()
+            if tk not in ticker_set:
+                continue
+            rec_market = MarketCalendar.resolve_market(str(f.get("market") or spec.market))
+            if rec_market != spec.market:
+                continue
+
+            if spec_model_norm:
+                rec_model = normalize_model_name(f.get("model_name") or f.get("model"))
+                if not rec_model or rec_model != spec_model_norm:
+                    continue
+            if spec.model_revision is not None and str(f.get("model_revision") or "") != spec.model_revision:
+                continue
+            if spec.target_type and f.get("target_type") is not None and str(f.get("target_type")) != spec.target_type:
+                continue
+
+            try:
+                horizon = int(f.get("horizon", spec.forecast_horizon))
+            except (TypeError, ValueError):
+                continue
+            if horizon != spec.forecast_horizon or horizon < 1:
+                continue
+
+            created_raw = entry.get("created_at") if entry.get("created_at") is not None else f.get("created_at")
+            if created_raw is None:
+                pit_rejected_count += 1
+                continue
+            try:
+                created_utc = _require_aware_datetime(created_raw, "created_at").astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                pit_rejected_count += 1
+                continue
+            if created_utc > decision_utc:
+                pit_rejected_count += 1
+                continue
+
+            try:
+                last_bar_d = _parse_date(f["last_complete_bar"], "last_complete_bar")
+                target_d = _parse_date(f["target_date"], "target_date")
+                issued_utc = _require_aware_datetime(f["issued_at"], "issued_at").astimezone(timezone.utc)
+            except (KeyError, TypeError, ValueError):
+                pit_rejected_count += 1
+                continue
+
+            # Must be based on bars <= session_d, visible <= decision_utc, issued >= bar close, targeting a future session
+            bar_close_utc = market_session_close(last_bar_d, spec.market).astimezone(timezone.utc)
+            if last_bar_d > session_d or target_d <= session_d or issued_utc > decision_utc or issued_utc < bar_close_utc:
+                pit_rejected_count += 1
+                continue
+
+            pred_px = _finite_float(f.get("predicted_price", f.get("prediction")))
+            cur_px = _finite_float(f.get("current_price", f.get("price_basis_value")))
+            if pred_px is None or cur_px is None or cur_px <= 0.0:
+                continue
+
+            raw_mu = ((pred_px - cur_px) / cur_px) / float(horizon)
+            mu_daily = max(-0.02, min(0.02, raw_mu))
+            fid = str(f.get("forecast_id") or "")
+            sort_key = (issued_utc, last_bar_d, fid)
+            existing = best_by_ticker.get(tk)
+            if existing is None or sort_key > existing[0]:
+                best_by_ticker[tk] = (
+                    sort_key,
+                    {
+                        "ticker": tk,
+                        "session_date": session_d.isoformat(),
+                        "decision_at": decision_utc.isoformat(),
+                        "forecast_id": fid,
+                        "model_name": normalize_model_name(f.get("model_name") or f.get("model")) or spec_model_norm,
+                        "model_revision": f.get("model_revision"),
+                        "horizon": horizon,
+                        "current_price": float(cur_px),
+                        "predicted_price": float(pred_px),
+                        "raw_expected_daily_return": float(raw_mu),
+                        "mu_daily": float(mu_daily),
+                        "pretraining_contaminated": contaminated,
+                        "black_swan": tk in black_swan_set,
+                    },
+                )
+
+        signals_by_ticker = {tk: pair[1] for tk, pair in best_by_ticker.items()}
+
+        beta_lookahead_ok = True
+        neut_diag: dict[str, Any] | None = None
+
+        if spec.neutralization_mode != "none":
+            hard_excluded = set(black_swan_set)
+            beta_map: dict[str, float | None] | None = None
+            if need_beta:
+                beta_start_d = session_d - timedelta(days=max(62, spec.cov_lookback_days) * 3 + 30)
+                bm_start_d = beta_start_d if benchmark_bars is None else None
+                if active_con is not None or db_manager is not None or bars_by_ticker is not None:
+                    filtered_bars, _, _, _, loaded_bm_bars, _ = _load_pit_market_inputs(
+                        spec,
+                        clean_tickers,
+                        beta_start_d,
+                        session_d,
+                        decision_utc,
+                        need_bars=True,
+                        need_inst=False,
+                        need_fundamentals=False,
+                        db_manager=db_manager,
+                        con=active_con,
+                        bars_by_ticker=bars_by_ticker,
+                        black_swan_tickers=black_swan_set,
+                        benchmark_start_d=bm_start_d,
+                    )
+                else:
+                    filtered_bars = {tk: [] for tk in clean_tickers}
+                    loaded_bm_bars = []
+                if managed_ctx is not None:
+                    managed_ctx.__exit__(None, None, None)
+                    managed_ctx = None
+                    active_con = con
+                if managed_db_con is not None:
+                    managed_db_con.close()
+                    managed_db_con = None
+                    active_con = con
+
+                raw_bm = list(benchmark_bars) if benchmark_bars is not None else loaded_bm_bars
+                pit_bm, bm_lookahead_clean = _filter_benchmark_bars_pit(
+                    raw_bm,
+                    session_d,
+                    decision_utc,
+                    spec.pit_mode,
+                    allow_backfill_replay=allow_backfill_replay,
+                )
+                beta_flags: list[bool] = []
+                beta_map = _compute_beta_map_for_tickers(
+                    clean_tickers,
+                    filtered_bars,
+                    pit_bm,
+                    session_d,
+                    excluded_tickers=hard_excluded,
+                    decision_at=decision_utc,
+                    pit_mode=spec.pit_mode,
+                    lookahead_flag_out=beta_flags,
+                    allow_backfill_replay=allow_backfill_replay,
+                )
+                if (not bm_lookahead_clean) or (False in beta_flags):
+                    beta_lookahead_ok = False
+
+            raw_scores: dict[str, float | None] = {}
+            for tk in clean_tickers:
+                if tk in signals_by_ticker:
+                    raw_val = _finite_float(signals_by_ticker[tk].get("raw_expected_daily_return"))
+                    raw_scores[tk] = (
+                        float(raw_val) if raw_val is not None else float(signals_by_ticker[tk]["mu_daily"])
+                    )
+                elif tk in hard_excluded:
+                    raw_scores[tk] = None
+
+            neut_res = neutralize_factor_cross_section(
+                raw_scores,
+                mode=spec.neutralization_mode,
+                sector_map=sector_map,
+                beta_map=beta_map,
+                excluded_tickers=hard_excluded,
+            )
+            neut_diag = _strip_neutralization_scores(neut_res)
+            if neut_res["status"] == "ok":
+                updated_signals: dict[str, dict[str, Any]] = {}
+                for tk, z_neut in neut_res["scores"].items():
+                    entry = dict(signals_by_ticker[tk])
+                    z_val = float(z_neut)
+                    entry["pre_neutralization_mu_daily"] = float(entry["mu_daily"])
+                    entry["z_score"] = z_val
+                    entry["mu_daily"] = float(max(-0.02, min(0.02, z_val * spec.daily_vol_scale)))
+                    updated_signals[tk] = entry
+                signals_by_ticker = updated_signals
+            else:
+                signals_by_ticker = {}
     finally:
         if managed_ctx is not None:
             managed_ctx.__exit__(None, None, None)
+            active_con = con
+        if managed_db_con is not None:
+            managed_db_con.close()
+            active_con = con
 
-    if macro_exposure_override is not None:
-        exp_val = _finite_float(macro_exposure_override)
-        if exp_val is None or not 0.0 <= exp_val <= 1.0:
-            raise ValueError("macro_exposure_override must be finite and in [0, 1]")
-        macro_exposure = float(exp_val)
-        macro_gate_meta: dict[str, Any] = {"enabled": spec.use_macro_regime_gate, "override": True, "macro_exposure": macro_exposure}
-    else:
-        macro_exposure, macro_gate_meta = _evaluate_macro_regime_gate(
-            spec, session_d, decision_utc, covariate_store
-        )
-
-    contaminated = is_pretraining_contaminated(session_d, spec.model_weight_cutoff_date)
-    spec_model_norm = normalize_model_name(spec.model_name)
-
-    best_by_ticker: dict[str, tuple[tuple[datetime, date, str], dict[str, Any]]] = {}
-    pit_rejected_count = 0
-    for entry in rows:
-        f = entry.get("forecast")
-        if not isinstance(f, Mapping):
-            continue
-        tk = str(f.get("ticker") or "").strip().upper()
-        if tk not in ticker_set:
-            continue
-        rec_market = MarketCalendar.resolve_market(str(f.get("market") or spec.market))
-        if rec_market != spec.market:
-            continue
-
-        if spec_model_norm:
-            rec_model = normalize_model_name(f.get("model_name") or f.get("model"))
-            if not rec_model or rec_model != spec_model_norm:
-                continue
-        if spec.model_revision is not None and str(f.get("model_revision") or "") != spec.model_revision:
-            continue
-        if spec.target_type and f.get("target_type") is not None and str(f.get("target_type")) != spec.target_type:
-            continue
-
-        try:
-            horizon = int(f.get("horizon", spec.forecast_horizon))
-        except (TypeError, ValueError):
-            continue
-        if horizon != spec.forecast_horizon or horizon < 1:
-            continue
-
-        created_raw = entry.get("created_at") if entry.get("created_at") is not None else f.get("created_at")
-        if created_raw is None:
-            pit_rejected_count += 1
-            continue
-        try:
-            created_utc = _require_aware_datetime(created_raw, "created_at").astimezone(timezone.utc)
-        except (TypeError, ValueError):
-            pit_rejected_count += 1
-            continue
-        if created_utc > decision_utc:
-            pit_rejected_count += 1
-            continue
-
-        try:
-            last_bar_d = _parse_date(f["last_complete_bar"], "last_complete_bar")
-            target_d = _parse_date(f["target_date"], "target_date")
-            issued_utc = _require_aware_datetime(f["issued_at"], "issued_at").astimezone(timezone.utc)
-        except (KeyError, TypeError, ValueError):
-            pit_rejected_count += 1
-            continue
-
-        # Must be based on bars <= session_d, visible <= decision_utc, issued >= bar close, targeting a future session
-        bar_close_utc = market_session_close(last_bar_d, spec.market).astimezone(timezone.utc)
-        if last_bar_d > session_d or target_d <= session_d or issued_utc > decision_utc or issued_utc < bar_close_utc:
-            pit_rejected_count += 1
-            continue
-
-        pred_px = _finite_float(f.get("predicted_price", f.get("prediction")))
-        cur_px = _finite_float(f.get("current_price", f.get("price_basis_value")))
-        if pred_px is None or cur_px is None or cur_px <= 0.0:
-            continue
-
-        raw_mu = ((pred_px - cur_px) / cur_px) / float(horizon)
-        mu_daily = max(-0.02, min(0.02, raw_mu))
-        fid = str(f.get("forecast_id") or "")
-        sort_key = (issued_utc, last_bar_d, fid)
-        existing = best_by_ticker.get(tk)
-        if existing is None or sort_key > existing[0]:
-            best_by_ticker[tk] = (
-                sort_key,
-                {
-                    "ticker": tk,
-                    "session_date": session_d.isoformat(),
-                    "decision_at": decision_utc.isoformat(),
-                    "forecast_id": fid,
-                    "model_name": normalize_model_name(f.get("model_name") or f.get("model")) or spec_model_norm,
-                    "model_revision": f.get("model_revision"),
-                    "horizon": horizon,
-                    "current_price": float(cur_px),
-                    "predicted_price": float(pred_px),
-                    "raw_expected_daily_return": float(raw_mu),
-                    "mu_daily": float(mu_daily),
-                    "pretraining_contaminated": contaminated,
-                    "black_swan": tk in black_swan_set,
-                },
-            )
-
-    signals_by_ticker = {tk: pair[1] for tk, pair in best_by_ticker.items()}
+    no_lookahead_verified = (
+        (not need_sector or resolved_sector_vintage in _PIT_VERIFIED_SECTOR_VINTAGES)
+        and beta_lookahead_ok
+    )
     excluded_tickers = sorted(tk for tk in clean_tickers if tk not in signals_by_ticker)
     coverage = float(len(signals_by_ticker) / len(clean_tickers)) if clean_tickers else 0.0
 
@@ -2079,7 +2420,12 @@ def generate_foundation_signals(
         "black_swan_tickers": sorted(black_swan_set),
         "macro_exposure": macro_exposure,
         "macro_gate": macro_gate_meta,
+        "neutralization_mode": spec.neutralization_mode,
+        "sector_classification_vintage": resolved_sector_vintage if need_sector else "not_applicable",
+        "no_lookahead_verified": no_lookahead_verified,
     }
+    if neut_diag is not None:
+        metadata["neutralization"] = neut_diag
     return signals_by_ticker, black_swan_set, macro_exposure, metadata
 
 
@@ -2154,10 +2500,16 @@ def _evaluate_factor_sleeve(
     pit_stats: dict[str, int],
     bars_no_lookahead: bool,
     raw_fund_verified: Mapping[str, bool] | None = None,
+    black_swan_set: set[str] | None = None,
+    sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
+    beta_map: Mapping[str, float | None] | None = None,
+    beta_lookahead_ok: bool = True,
 ) -> SleeveSignalResult:
     min_valid = _sleeve_int_param(sleeve, ("min_valid_tickers",), spec.min_valid_tickers, 1)
     raw_values: dict[str, float | None] = {}
     sleeve_no_lookahead = bars_no_lookahead
+    hard_excluded = set(stale_set) | set(black_swan_set or ())
 
     if sleeve.sleeve_type == "momentum":
         lookback = _sleeve_int_param(sleeve, ("momentum_lookback_days", "lookback_days", "window"), spec.momentum_lookback_days, 1)
@@ -2219,7 +2571,41 @@ def _evaluate_factor_sleeve(
     else:
         raise ValueError(f"unsupported factor sleeve_type: {sleeve.sleeve_type!r}")
 
-    z_scores, z_stats = _cross_sectional_zscores(raw_values, min_valid)
+    sleeve_nmode = sleeve.neutralization_mode
+    resolved_vintage = _resolve_sector_classification_vintage(sector_classification_vintage)
+    sleeve_meta: dict[str, Any] = {"neutralization_mode": sleeve_nmode}
+
+    if sleeve_nmode == "none":
+        z_scores, z_stats = _cross_sectional_zscores(raw_values, min_valid)
+        sleeve_meta["factor_stats"] = z_stats
+        sleeve_meta["sector_classification_vintage"] = "not_applicable"
+        source_tier = "pit_verified" if sleeve_no_lookahead else "replay_unverified_ingest"
+    else:
+        neut_res = neutralize_factor_cross_section(
+            raw_values,
+            mode=sleeve_nmode,
+            sector_map=sector_map,
+            beta_map=beta_map,
+            excluded_tickers=hard_excluded,
+        )
+        z_scores = dict(neut_res["scores"]) if neut_res["status"] == "ok" else {}
+        sleeve_meta["neutralization"] = _strip_neutralization_scores(neut_res)
+        sleeve_meta["factor_stats"] = {
+            "valid_count": len(z_scores),
+            "status": neut_res["status"],
+        }
+        uses_non_pit_sector = ("sector" in sleeve_nmode) and (resolved_vintage not in _PIT_VERIFIED_SECTOR_VINTAGES)
+        sleeve_meta["sector_classification_vintage"] = resolved_vintage if "sector" in sleeve_nmode else "not_applicable"
+        if "beta" in sleeve_nmode and not beta_lookahead_ok:
+            sleeve_no_lookahead = False
+        if uses_non_pit_sector:
+            sleeve_no_lookahead = False
+            source_tier = "static_sector_snapshot"
+        elif not sleeve_no_lookahead:
+            source_tier = "replay_unverified_ingest"
+        else:
+            source_tier = "pit_verified"
+
     mu_daily = {
         tk: float(max(-0.02, min(0.02, z_val * spec.daily_vol_scale)))
         for tk, z_val in z_scores.items()
@@ -2242,10 +2628,10 @@ def _evaluate_factor_sleeve(
         is_contaminated=False,
         cutoff_date=None,
         model_revision=None,
-        source_tier="pit_verified" if sleeve_no_lookahead else "replay_unverified_ingest",
+        source_tier=source_tier,
         no_lookahead_verified=sleeve_no_lookahead,
         provenance_digest=provenance,
-        metadata={"factor_stats": z_stats},
+        metadata=sleeve_meta,
     )
 
 
@@ -2256,6 +2642,12 @@ def _evaluate_foundation_sleeve(
     decision_dt: datetime,
     clean_tickers: Sequence[str],
     store: ForecastStore | None,
+    *,
+    hard_excluded: set[str] | None = None,
+    sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
+    beta_map: Mapping[str, float | None] | None = None,
+    beta_lookahead_ok: bool = True,
 ) -> tuple[SleeveSignalResult, int]:
     eff_model = normalize_model_name(sleeve.model_name or spec.model_name)
     eff_revision = sleeve.model_revision or spec.model_revision
@@ -2327,6 +2719,44 @@ def _evaluate_foundation_sleeve(
         scores[tk] = float(raw_val) if raw_val is not None else mu_val
         mu_daily[tk] = mu_val
 
+    sleeve_nmode = sleeve.neutralization_mode
+    resolved_vintage = _resolve_sector_classification_vintage(sector_classification_vintage)
+    sleeve_no_lookahead = True
+    source_tier = "pit_verified"
+    sleeve_meta: dict[str, Any] = {
+        "model_name": eff_model or None,
+        "forecast_horizon": eff_horizon,
+        "pit_rejected_count": int(fm_meta.get("pit_rejected_count", 0)),
+        "neutralization_mode": sleeve_nmode,
+        "sector_classification_vintage": "not_applicable",
+    }
+    if sleeve_nmode != "none":
+        neut_res = neutralize_factor_cross_section(
+            scores,
+            mode=sleeve_nmode,
+            sector_map=sector_map,
+            beta_map=beta_map,
+            excluded_tickers=hard_excluded or (),
+        )
+        sleeve_meta["neutralization"] = _strip_neutralization_scores(neut_res)
+        if neut_res["status"] == "ok":
+            scores = dict(neut_res["scores"])
+            mu_daily = {
+                tk: float(max(-0.02, min(0.02, z_val * spec.daily_vol_scale)))
+                for tk, z_val in scores.items()
+            }
+        else:
+            scores = {}
+            mu_daily = {}
+        if "beta" in sleeve_nmode and not beta_lookahead_ok:
+            sleeve_no_lookahead = False
+            source_tier = "replay_unverified_ingest"
+        if "sector" in sleeve_nmode:
+            sleeve_meta["sector_classification_vintage"] = resolved_vintage
+            if resolved_vintage not in _PIT_VERIFIED_SECTOR_VINTAGES:
+                sleeve_no_lookahead = False
+                source_tier = "static_sector_snapshot"
+
     coverage = float(len(mu_daily) / len(clean_tickers)) if clean_tickers else 0.0
     provenance = compute_canonical_sha256(
         {
@@ -2348,14 +2778,10 @@ def _evaluate_foundation_sleeve(
         is_contaminated=is_contaminated,
         cutoff_date=resolved_cutoff,
         model_revision=eff_revision,
-        source_tier="pit_verified",
-        no_lookahead_verified=True,
+        source_tier=source_tier,
+        no_lookahead_verified=sleeve_no_lookahead,
         provenance_digest=provenance,
-        metadata={
-            "model_name": eff_model or None,
-            "forecast_horizon": eff_horizon,
-            "pit_rejected_count": int(fm_meta.get("pit_rejected_count", 0)),
-        },
+        metadata=sleeve_meta,
     )
     return res, int(fm_meta.get("pit_rejected_count", 0))
 
@@ -2383,6 +2809,9 @@ def generate_multi_sleeve_signals(
     session_index: int | None = None,
     settled_sleeve_ic_history: Mapping[str, Sequence[tuple[int, float, bool]]] | None = None,
     prev_sleeve_weights: Mapping[str, float] | None = None,
+    sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
+    allow_backfill_replay: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], set[str], float, dict[str, Any]]:
     """Evaluate all configured alpha sleeves, classify PIT macro regime, and blend clean signals."""
     if spec.signal_source != "multi_sleeve" or not spec.sleeves:
@@ -2403,13 +2832,29 @@ def generate_multi_sleeve_signals(
     for sleeve in spec.sleeves:
         if sleeve.sleeve_type not in supported_multi_types:
             raise ValueError(f"unsupported sleeve_type in generate_multi_sleeve_signals: {sleeve.sleeve_type!r}")
+        if sleeve.neutralization_mode not in _SUPPORTED_NEUTRALIZATION_MODES:
+            raise ValueError(f"unsupported sleeve neutralization_mode: {sleeve.neutralization_mode!r}")
 
     need_factor_bars = any(s.sleeve_type in factor_sleeve_types for s in spec.sleeves)
     need_inst = any(s.sleeve_type == "institutional_flow" for s in spec.sleeves)
     need_fundamentals = any(s.sleeve_type == "fundamental_pit" for s in spec.sleeves)
     need_foundation = any(s.sleeve_type == "foundation_model" for s in spec.sleeves)
+    any_needs_beta = ("beta" in spec.neutralization_mode) or any(
+        "beta" in s.neutralization_mode for s in spec.sleeves
+    )
+    any_needs_sector = ("sector" in spec.neutralization_mode) or any(
+        "sector" in s.neutralization_mode for s in spec.sleeves
+    )
+    need_bars = need_factor_bars or any_needs_beta
+    resolved_sector_vintage = _resolve_sector_classification_vintage(sector_classification_vintage)
 
-    max_bars_needed = max(spec.momentum_lookback_days + 1, spec.ma_trend_window, spec.vol_window + 1, 20)
+    max_bars_needed = max(
+        spec.momentum_lookback_days + 1,
+        spec.ma_trend_window,
+        spec.vol_window + 1,
+        62 if any_needs_beta else 20,
+        20,
+    )
     for sleeve in spec.sleeves:
         if sleeve.sleeve_type == "momentum":
             lb = _sleeve_int_param(sleeve, ("momentum_lookback_days", "lookback_days", "window"), spec.momentum_lookback_days, 1)
@@ -2422,16 +2867,18 @@ def generate_multi_sleeve_signals(
             max_bars_needed = max(max_bars_needed, vw + 1)
 
     start_d = session_d - timedelta(days=max_bars_needed * 3 + 30)
-    bm_start_d = session_d - timedelta(days=max(allocator_spec.benchmark_ma_window, 60) * 3 + 30)
+    bm_start_d = session_d - timedelta(
+        days=max(allocator_spec.benchmark_ma_window, 62 if any_needs_beta else 60) * 3 + 30
+    )
 
     raw_fund_verified: dict[str, bool] = {}
     filtered_bars, raw_inst_map, raw_fund_map, black_swan_set, loaded_bm_bars, pit_stats = _load_pit_market_inputs(
         spec,
-        clean_tickers if (need_factor_bars or spec.use_black_swan_filter) else [],
+        clean_tickers if (need_bars or spec.use_black_swan_filter) else [],
         start_d,
         session_d,
         decision_utc,
-        need_bars=need_factor_bars,
+        need_bars=need_bars,
         need_inst=need_inst,
         need_fundamentals=need_fundamentals,
         db_manager=db_manager,
@@ -2447,7 +2894,7 @@ def generate_multi_sleeve_signals(
     resolved_bm_bars = list(benchmark_bars) if benchmark_bars is not None else loaded_bm_bars
 
     stale_tickers: list[str] = []
-    if need_factor_bars and max_bar_staleness_sessions is not None:
+    if need_bars and max_bar_staleness_sessions is not None:
         for tk in clean_tickers:
             bars = filtered_bars.get(tk, [])
             if bars:
@@ -2455,6 +2902,32 @@ def generate_multi_sleeve_signals(
                 if _count_trading_sessions_after(latest_bar_d, session_d, spec.market) > max_bar_staleness_sessions:
                     stale_tickers.append(tk)
     stale_set = set(stale_tickers)
+    hard_excluded = black_swan_set | stale_set
+
+    beta_map: dict[str, float | None] | None = None
+    beta_lookahead_ok = True
+    if any_needs_beta:
+        pit_bm_for_beta, bm_lookahead_clean = _filter_benchmark_bars_pit(
+            resolved_bm_bars,
+            session_d,
+            decision_utc,
+            spec.pit_mode,
+            allow_backfill_replay=allow_backfill_replay,
+        )
+        beta_flags: list[bool] = []
+        beta_map = _compute_beta_map_for_tickers(
+            clean_tickers,
+            filtered_bars,
+            pit_bm_for_beta,
+            session_d,
+            excluded_tickers=hard_excluded,
+            decision_at=decision_utc,
+            pit_mode=spec.pit_mode,
+            lookahead_flag_out=beta_flags,
+            allow_backfill_replay=allow_backfill_replay,
+        )
+        if (not bm_lookahead_clean) or (False in beta_flags):
+            beta_lookahead_ok = False
 
     bars_no_lookahead = True
     if spec.pit_mode != "live_pit":
@@ -2493,6 +2966,11 @@ def generate_multi_sleeve_signals(
                 pit_stats=pit_stats,
                 bars_no_lookahead=bars_no_lookahead,
                 raw_fund_verified=raw_fund_verified,
+                black_swan_set=black_swan_set,
+                sector_map=sector_map,
+                sector_classification_vintage=resolved_sector_vintage,
+                beta_map=beta_map,
+                beta_lookahead_ok=beta_lookahead_ok,
             )
             sleeve_results_obj[sleeve.sleeve_id] = res
         else:
@@ -2503,6 +2981,11 @@ def generate_multi_sleeve_signals(
                 decision_dt,
                 clean_tickers,
                 store,
+                hard_excluded=hard_excluded,
+                sector_map=sector_map,
+                sector_classification_vintage=resolved_sector_vintage,
+                beta_map=beta_map,
+                beta_lookahead_ok=beta_lookahead_ok,
             )
             total_pit_rejected += fm_rejected
             sleeve_results_obj[sleeve.sleeve_id] = res
@@ -2606,11 +3089,48 @@ def generate_multi_sleeve_signals(
     else:
         excluded_tickers = list(clean_tickers)
 
+    comp_neut_diag: dict[str, Any] | None = None
+    if spec.neutralization_mode != "none":
+        raw_composite = {
+            tk: (signals_by_ticker[tk]["z_score"] if tk in signals_by_ticker else None)
+            for tk in clean_tickers
+            if tk in signals_by_ticker or tk in hard_excluded
+        }
+        comp_neut = neutralize_factor_cross_section(
+            raw_composite,
+            mode=spec.neutralization_mode,
+            sector_map=sector_map,
+            beta_map=beta_map,
+            excluded_tickers=hard_excluded,
+        )
+        comp_neut_diag = _strip_neutralization_scores(comp_neut)
+        if comp_neut["status"] == "ok":
+            updated_signals: dict[str, dict[str, Any]] = {}
+            for tk, z_neut in comp_neut["scores"].items():
+                entry = dict(signals_by_ticker[tk])
+                z_val = float(z_neut)
+                entry["pre_neutralization_z_score"] = float(entry["z_score"])
+                entry["z_score"] = z_val
+                entry["mu_daily"] = float(max(-0.02, min(0.02, z_val * spec.daily_vol_scale)))
+                updated_signals[tk] = entry
+            signals_by_ticker = updated_signals
+        else:
+            signals_by_ticker = {}
+        excluded_tickers = [tk for tk in clean_tickers if tk not in signals_by_ticker]
+
     effective_max_total_weight = float(alloc_result["effective_max_total_weight"])
     coverage = float(len(signals_by_ticker) / len(clean_tickers)) if clean_tickers else 0.0
     no_pretraining_contamination = not bool(alloc_result["any_contaminated_contributing"])
-    no_lookahead_verified = bool(regime_info["no_lookahead_verified"]) and all(
-        r.no_lookahead_verified for r in sleeve_results_obj.values()
+    composite_lookahead_ok = (
+        ("sector" not in spec.neutralization_mode)
+        or (resolved_sector_vintage in _PIT_VERIFIED_SECTOR_VINTAGES)
+    )
+    if "beta" in spec.neutralization_mode and not beta_lookahead_ok:
+        composite_lookahead_ok = False
+    no_lookahead_verified = (
+        bool(regime_info["no_lookahead_verified"])
+        and composite_lookahead_ok
+        and all(r.no_lookahead_verified for r in sleeve_results_obj.values())
     )
 
     metadata: dict[str, Any] = {
@@ -2641,7 +3161,11 @@ def generate_multi_sleeve_signals(
         "pretraining_contaminated": bool(any(r.is_contaminated for r in sleeve_results_obj.values())),
         "no_pretraining_contamination": no_pretraining_contamination,
         "no_lookahead_verified": no_lookahead_verified,
+        "neutralization_mode": spec.neutralization_mode,
+        "sector_classification_vintage": resolved_sector_vintage if any_needs_sector else "not_applicable",
     }
+    if comp_neut_diag is not None:
+        metadata["neutralization"] = comp_neut_diag
     json.dumps(metadata, allow_nan=False)
     json.dumps(signals_by_ticker, allow_nan=False)
     return signals_by_ticker, black_swan_set, effective_max_total_weight, metadata
@@ -2651,13 +3175,41 @@ def generate_signals(
     spec: StrategySpec,
     session_date: date | datetime | str,
     tickers: Sequence[str],
+    *,
+    sector_map: Mapping[str, str] | None = None,
+    sector_classification_vintage: str = "current_static_snapshot",
+    benchmark_bars: Sequence[Mapping[str, Any]] | None = None,
     **kwargs: Any,
 ) -> tuple[dict[str, dict[str, Any]], set[str], float, dict[str, Any]]:
     """Dispatch signal generation according to `spec.signal_source`."""
     if spec.signal_source == "factor_composite":
-        return generate_factor_signals(spec, session_date, tickers, **kwargs)
+        return generate_factor_signals(
+            spec,
+            session_date,
+            tickers,
+            sector_map=sector_map,
+            sector_classification_vintage=sector_classification_vintage,
+            benchmark_bars=benchmark_bars,
+            **kwargs,
+        )
     if spec.signal_source == "foundation_model":
-        return generate_foundation_signals(spec, session_date, tickers, **kwargs)
+        return generate_foundation_signals(
+            spec,
+            session_date,
+            tickers,
+            sector_map=sector_map,
+            sector_classification_vintage=sector_classification_vintage,
+            benchmark_bars=benchmark_bars,
+            **kwargs,
+        )
     if spec.signal_source == "multi_sleeve":
-        return generate_multi_sleeve_signals(spec, session_date, tickers, **kwargs)
+        return generate_multi_sleeve_signals(
+            spec,
+            session_date,
+            tickers,
+            sector_map=sector_map,
+            sector_classification_vintage=sector_classification_vintage,
+            benchmark_bars=benchmark_bars,
+            **kwargs,
+        )
     raise ValueError(f"unsupported signal_source: {spec.signal_source!r}")

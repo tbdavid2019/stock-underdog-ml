@@ -152,6 +152,7 @@ class DuckDBManager:
         "backtest_runs",
         "paper_sleeve_signal_history",
         "paper_allocator_state",
+        "factor_research_runs",
     )
 
     def _schema_ready_read_only(self) -> bool:
@@ -174,6 +175,11 @@ class DuckDBManager:
                 con.execute(
                     "SELECT prev_sleeve_weights_json, current_sleeve_weights_json, last_decision_session "
                     "FROM paper_allocator_state LIMIT 0"
+                )
+                con.execute(
+                    "SELECT run_id, research_family_id, family_correction_version, "
+                    "run_pvalues_json, source_tiers_json "
+                    "FROM factor_research_runs LIMIT 0"
                 )
             return True
         except Exception:
@@ -900,6 +906,35 @@ class DuckDBManager:
                     current_sleeve_weights_json VARCHAR NOT NULL,
                     last_decision_session DATE NOT NULL,
                     updated_at TIMESTAMPTZ NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS factor_research_runs (
+                    run_id VARCHAR PRIMARY KEY,
+                    research_family_id VARCHAR NOT NULL,
+                    family_correction_version INTEGER NOT NULL DEFAULT 1,
+                    market VARCHAR NOT NULL,
+                    start_date DATE NOT NULL,
+                    end_date DATE NOT NULL,
+                    config_sha256 VARCHAR NOT NULL,
+                    data_snapshot_sha256 VARCHAR NOT NULL,
+                    report_tier VARCHAR NOT NULL,
+                    no_survivorship_bias BOOLEAN NOT NULL,
+                    no_lookahead_verified BOOLEAN NOT NULL,
+                    no_oos_parameter_selection BOOLEAN NOT NULL,
+                    neutralization_mode VARCHAR NOT NULL,
+                    sector_classification_vintage VARCHAR NOT NULL,
+                    source_tiers_json VARCHAR NOT NULL,
+                    trials_tested INTEGER NOT NULL,
+                    family_trials_tested INTEGER NOT NULL,
+                    run_pvalues_json VARCHAR NOT NULL,
+                    factors_json VARCHAR NOT NULL,
+                    horizons_json VARCHAR NOT NULL,
+                    summary_json VARCHAR NOT NULL,
+                    ic_series_json VARCHAR NOT NULL,
+                    quantile_stats_json VARCHAR NOT NULL,
+                    decay_stats_json VARCHAR NOT NULL,
+                    correlation_matrix_json VARCHAR NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL
                 );
                 """)
 
@@ -6665,6 +6700,535 @@ class DuckDBManager:
             })
         return out
 
+    # ==================== Factor Research Lab Runs ====================
 
+    _FACTOR_RESEARCH_BASE_COLUMNS = (
+        "run_id",
+        "research_family_id",
+        "family_correction_version",
+        "market",
+        "start_date",
+        "end_date",
+        "config_sha256",
+        "data_snapshot_sha256",
+        "report_tier",
+        "no_survivorship_bias",
+        "no_lookahead_verified",
+        "no_oos_parameter_selection",
+        "neutralization_mode",
+        "sector_classification_vintage",
+        "source_tiers_json",
+        "trials_tested",
+        "family_trials_tested",
+        "run_pvalues_json",
+        "factors_json",
+        "horizons_json",
+        "summary_json",
+    )
+    _FACTOR_RESEARCH_TAIL_COLUMNS = (
+        "quantile_stats_json",
+        "decay_stats_json",
+        "correlation_matrix_json",
+        "created_at",
+    )
+    _FACTOR_RESEARCH_ALL_COLUMNS = (
+        _FACTOR_RESEARCH_BASE_COLUMNS + ("ic_series_json",) + _FACTOR_RESEARCH_TAIL_COLUMNS
+    )
+    _FACTOR_RESEARCH_LIST_COLUMNS = (
+        _FACTOR_RESEARCH_BASE_COLUMNS + _FACTOR_RESEARCH_TAIL_COLUMNS
+    )
 
+    @staticmethod
+    def _reject_json_constant(token: str) -> None:
+        raise ValueError(f"Non-finite JSON constant {token!r} is not allowed")
+
+    @classmethod
+    def _strict_json_dumps(cls, value: Any, field_name: str) -> str:
+        """Serialize value to strict JSON (allow_nan=False), rejecting NaN/Infinity."""
+        if value is None:
+            raise ValueError(f"{field_name} is required and cannot be None")
+        if isinstance(value, str):
+            parsed = json.loads(value, parse_constant=cls._reject_json_constant)
+            return json.dumps(
+                parsed,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        return json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+
+    @staticmethod
+    def _require_non_empty_str(val: Any, field_name: str) -> str:
+        if val is None or not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{field_name} is required and must be a non-empty string")
+        return val.strip()
+
+    @staticmethod
+    def _require_bool_val(val: Any, field_name: str) -> bool:
+        if val is None or not isinstance(val, bool):
+            raise ValueError(f"{field_name} must be a boolean")
+        return bool(val)
+
+    @classmethod
+    def _resolve_factor_json_field(
+        cls,
+        run_row: Dict[str, Any],
+        json_col: str,
+        raw_key: str,
+    ) -> str:
+        if json_col in run_row and run_row[json_col] is not None:
+            return cls._strict_json_dumps(run_row[json_col], json_col)
+        if raw_key in run_row and run_row[raw_key] is not None:
+            return cls._strict_json_dumps(run_row[raw_key], raw_key)
+        raise ValueError(f"{json_col} (or {raw_key}) is required and cannot be None")
+
+    @classmethod
+    def _decode_factor_research_row(
+        cls,
+        columns: Tuple[str, ...],
+        row: Tuple[Any, ...],
+    ) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for col, val in zip(columns, row):
+            if col in ("start_date", "end_date"):
+                out[col] = cls._parse_pit_date(val, col).isoformat()
+            elif col == "created_at":
+                out[col] = cls._parse_tz_aware_utc(val, "created_at").isoformat()
+            elif col in ("family_correction_version", "trials_tested", "family_trials_tested"):
+                out[col] = int(val)
+            elif col in (
+                "no_survivorship_bias",
+                "no_lookahead_verified",
+                "no_oos_parameter_selection",
+            ):
+                out[col] = bool(val)
+            elif col.endswith("_json"):
+                out[col[:-5]] = json.loads(val)
+            else:
+                out[col] = val
+        return out
+
+    @classmethod
+    def _extract_factor_pvalues(cls, raw_pvalues: Any, field_name: str = "run_pvalues") -> List[Optional[float]]:
+        if isinstance(raw_pvalues, str):
+            raw_pvalues = json.loads(raw_pvalues, parse_constant=cls._reject_json_constant)
+        if not isinstance(raw_pvalues, (list, tuple)):
+            raise ValueError(f"{field_name} must be a list or tuple")
+        out: List[Optional[float]] = []
+        for item in raw_pvalues:
+            val_raw = item.get("p_value") if isinstance(item, dict) else item
+            if val_raw is None:
+                out.append(None)
+                continue
+            if isinstance(val_raw, bool):
+                raise ValueError(f"invalid boolean p-value in {field_name}: {val_raw!r}")
+            try:
+                num = float(val_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid p-value in {field_name}: {val_raw!r}") from exc
+            if not math.isfinite(num):
+                raise ValueError(f"non-finite p-value in {field_name}: {val_raw!r}")
+            out.append(num)
+        return out
+
+    def _prepare_factor_research_params(self, run_row: Dict[str, Any]) -> Tuple[str, List[Any]]:
+        run_id = self._require_non_empty_str(run_row.get("run_id"), "run_id")
+        research_family_id = self._require_non_empty_str(
+            run_row.get("research_family_id"), "research_family_id"
+        )
+        raw_version = run_row.get("family_correction_version")
+        family_correction_version = (
+            1
+            if raw_version is None
+            else self._require_int_val(raw_version, "family_correction_version", non_negative=True)
+        )
+        if family_correction_version < 1:
+            raise ValueError("family_correction_version must be >= 1")
+
+        market = self._require_non_empty_str(run_row.get("market"), "market").upper()
+        start_date = self._parse_pit_date(run_row.get("start_date"), "start_date")
+        end_date = self._parse_pit_date(run_row.get("end_date"), "end_date")
+        config_sha256 = self._require_non_empty_str(run_row.get("config_sha256"), "config_sha256")
+        data_snapshot_sha256 = self._require_non_empty_str(
+            run_row.get("data_snapshot_sha256"), "data_snapshot_sha256"
+        )
+        report_tier = self._require_non_empty_str(run_row.get("report_tier"), "report_tier")
+        no_survivorship_bias = self._require_bool_val(
+            run_row.get("no_survivorship_bias"), "no_survivorship_bias"
+        )
+        no_lookahead_verified = self._require_bool_val(
+            run_row.get("no_lookahead_verified"), "no_lookahead_verified"
+        )
+        no_oos_parameter_selection = self._require_bool_val(
+            run_row.get("no_oos_parameter_selection"), "no_oos_parameter_selection"
+        )
+        neutralization_mode = self._require_non_empty_str(
+            run_row.get("neutralization_mode"), "neutralization_mode"
+        )
+        sector_classification_vintage = self._require_non_empty_str(
+            run_row.get("sector_classification_vintage"), "sector_classification_vintage"
+        )
+        trials_tested = self._require_int_val(
+            run_row.get("trials_tested"), "trials_tested", non_negative=True
+        )
+        family_trials_tested = self._require_int_val(
+            run_row.get("family_trials_tested"), "family_trials_tested", non_negative=True
+        )
+
+        source_tiers_json = self._resolve_factor_json_field(
+            run_row, "source_tiers_json", "source_tiers"
+        )
+        run_pvalues_json = self._resolve_factor_json_field(
+            run_row, "run_pvalues_json", "run_pvalues"
+        )
+        factors_json = self._resolve_factor_json_field(run_row, "factors_json", "factors")
+        horizons_json = self._resolve_factor_json_field(run_row, "horizons_json", "horizons")
+        summary_json = self._resolve_factor_json_field(run_row, "summary_json", "summary")
+        ic_series_json = self._resolve_factor_json_field(run_row, "ic_series_json", "ic_series")
+        quantile_stats_json = self._resolve_factor_json_field(
+            run_row, "quantile_stats_json", "quantile_stats"
+        )
+        decay_stats_json = self._resolve_factor_json_field(
+            run_row, "decay_stats_json", "decay_stats"
+        )
+        correlation_matrix_json = self._resolve_factor_json_field(
+            run_row, "correlation_matrix_json", "correlation_matrix"
+        )
+
+        raw_created_at = run_row.get("created_at")
+        created_at = (
+            datetime.datetime.now(datetime.timezone.utc)
+            if raw_created_at is None
+            else self._parse_tz_aware_utc(raw_created_at, "created_at")
+        )
+
+        params = [
+            run_id,
+            research_family_id,
+            family_correction_version,
+            market,
+            start_date,
+            end_date,
+            config_sha256,
+            data_snapshot_sha256,
+            report_tier,
+            no_survivorship_bias,
+            no_lookahead_verified,
+            no_oos_parameter_selection,
+            neutralization_mode,
+            sector_classification_vintage,
+            source_tiers_json,
+            trials_tested,
+            family_trials_tested,
+            run_pvalues_json,
+            factors_json,
+            horizons_json,
+            summary_json,
+            ic_series_json,
+            quantile_stats_json,
+            decay_stats_json,
+            correlation_matrix_json,
+            created_at,
+        ]
+        return run_id, params
+
+    @staticmethod
+    def _upsert_factor_research_row_on_con(
+        con: Any,
+        run_id: str,
+        params: List[Any],
+    ) -> None:
+        con.execute("DELETE FROM factor_research_runs WHERE run_id = ?", [run_id])
+        con.execute(
+            """
+            INSERT INTO factor_research_runs (
+                run_id, research_family_id, family_correction_version, market,
+                start_date, end_date, config_sha256, data_snapshot_sha256,
+                report_tier, no_survivorship_bias, no_lookahead_verified,
+                no_oos_parameter_selection, neutralization_mode,
+                sector_classification_vintage, source_tiers_json,
+                trials_tested, family_trials_tested, run_pvalues_json,
+                factors_json, horizons_json, summary_json, ic_series_json,
+                quantile_stats_json, decay_stats_json, correlation_matrix_json,
+                created_at
+            ) VALUES (
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?
+            )
+            """,
+            params,
+        )
+
+    def save_factor_research_run(self, run_row: Dict[str, Any]) -> None:
+        """Persist a factor_research_runs row under write lock with strict allow_nan=False JSON validation."""
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        if not isinstance(run_row, dict):
+            raise ValueError("run_row must be a dict")
+
+        run_id, params = self._prepare_factor_research_params(run_row)
+        self._init_schema()
+
+        with self._write_lock(), self._get_connection(read_only=False) as con:
+            con.execute("BEGIN TRANSACTION")
+            try:
+                self._upsert_factor_research_row_on_con(con, run_id, params)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+
+    def save_factor_research_run_with_family_fdr(self, run_row: Dict[str, Any]) -> Dict[str, Any]:
+        """Atomically compute cross-run family FDR under write lock and persist factor_research_runs."""
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        if not isinstance(run_row, dict):
+            raise ValueError("run_row must be a dict")
+
+        from backtest.metrics import adjust_multiple_testing
+
+        run_id = self._require_non_empty_str(run_row.get("run_id"), "run_id")
+        research_family_id = self._require_non_empty_str(
+            run_row.get("research_family_id"), "research_family_id"
+        )
+        raw_pvals_source = (
+            run_row["run_pvalues"]
+            if ("run_pvalues" in run_row and run_row["run_pvalues"] is not None)
+            else run_row.get("run_pvalues_json")
+        )
+        if raw_pvals_source is None:
+            raise ValueError("run_pvalues_json (or run_pvalues) is required and cannot be None")
+        current_pvals = self._extract_factor_pvalues(raw_pvals_source, "run_pvalues")
+        parsed_run_pvals_entries = (
+            json.loads(raw_pvals_source, parse_constant=self._reject_json_constant)
+            if isinstance(raw_pvals_source, str)
+            else raw_pvals_source
+        )
+
+        if "summary" in run_row and isinstance(run_row["summary"], dict):
+            summary_dict = run_row["summary"]
+        elif "summary_json" in run_row and run_row["summary_json"] is not None:
+            raw_sum = run_row["summary_json"]
+            summary_dict = (
+                json.loads(raw_sum, parse_constant=self._reject_json_constant)
+                if isinstance(raw_sum, str)
+                else dict(raw_sum)
+            )
+            if not isinstance(summary_dict, dict):
+                raise ValueError("summary must be a dict")
+        else:
+            raise ValueError("summary_json (or summary) is required and cannot be None")
+
+        # Validate non-family fields & JSON blobs before acquiring write lock
+        self._prepare_factor_research_params(run_row)
+        self._init_schema()
+
+        with self._write_lock(), self._get_connection(read_only=False) as con:
+            con.execute("BEGIN TRANSACTION")
+            try:
+                existing_run = con.execute(
+                    "SELECT research_family_id FROM factor_research_runs WHERE run_id = ?",
+                    [run_id],
+                ).fetchone()
+                if existing_run is not None and str(existing_run[0]) != research_family_id:
+                    raise ValueError(
+                        "cannot move existing run_id to a different research_family_id"
+                    )
+
+                existing_rows = con.execute(
+                    """
+                    SELECT run_id, family_correction_version, run_pvalues_json
+                    FROM factor_research_runs
+                    WHERE research_family_id = ? AND run_id <> ?
+                    ORDER BY created_at ASC, run_id ASC
+                    """,
+                    [research_family_id, run_id],
+                ).fetchall()
+
+                max_version = 0
+                prior_pvals: List[Optional[float]] = []
+                for _, ver_raw, pvals_json_str in existing_rows:
+                    ver_int = int(ver_raw) if ver_raw is not None else 0
+                    if ver_int > max_version:
+                        max_version = ver_int
+                    prior_pvals.extend(
+                        self._extract_factor_pvalues(pvals_json_str, "prior_run_pvalues_json")
+                    )
+
+                next_version = max_version + 1
+                family_adj = adjust_multiple_testing([*prior_pvals, *current_pvals])
+                offset = len(prior_pvals)
+                cur_bonf = list(family_adj["bonferroni_p_values"][offset:])
+                cur_fdr = list(family_adj["bh_fdr_p_values"][offset:])
+
+                run_row["family_correction_version"] = next_version
+                run_row["family_trials_tested"] = int(family_adj["trials_total"])
+                summary_dict["family_valid_trials"] = int(family_adj["valid_family_size"])
+                summary_dict["family_multiple_testing"] = {
+                    "research_family_id": research_family_id,
+                    "family_correction_version": next_version,
+                    "prior_trials_count": len(prior_pvals),
+                    "current_trials_count": len(current_pvals),
+                    "family_trials_tested": int(family_adj["trials_total"]),
+                    "valid_family_size": int(family_adj["valid_family_size"]),
+                    "bonferroni_p_values": cur_bonf,
+                    "bh_fdr_p_values": cur_fdr,
+                }
+                trials_map = summary_dict.get("trials")
+                if isinstance(trials_map, dict) and isinstance(parsed_run_pvals_entries, (list, tuple)):
+                    for idx, entry in enumerate(parsed_run_pvals_entries):
+                        if not isinstance(entry, dict):
+                            continue
+                        tkey = entry.get("trial_key")
+                        if isinstance(tkey, str) and tkey in trials_map and isinstance(trials_map[tkey], dict):
+                            fdr_val = cur_fdr[idx]
+                            trials_map[tkey]["family_bonferroni_p_value"] = cur_bonf[idx]
+                            trials_map[tkey]["family_bh_fdr_p_value"] = fdr_val
+                            trials_map[tkey]["is_statistically_significant_fdr"] = bool(
+                                fdr_val is not None and fdr_val < 0.05
+                            )
+
+                run_row["summary"] = summary_dict
+                if "summary_json" in run_row and run_row["summary_json"] is not None:
+                    run_row["summary_json"] = self._strict_json_dumps(summary_dict, "summary_json")
+
+                prepared_id, params = self._prepare_factor_research_params(run_row)
+                self._upsert_factor_research_row_on_con(con, prepared_id, params)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+
+        return run_row
+
+    def get_factor_research_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """Read a single factor_research_runs record by run_id (read_only=True)."""
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        clean_id = str(run_id or "").strip()
+        if not clean_id:
+            return None
+
+        cols_sql = ", ".join(self._FACTOR_RESEARCH_ALL_COLUMNS)
+        with self._get_connection(read_only=True) as con:
+            row = con.execute(
+                f"SELECT {cols_sql} FROM factor_research_runs WHERE run_id = ?",
+                [clean_id],
+            ).fetchone()
+            if row is None:
+                return None
+            decoded = self._decode_factor_research_row(self._FACTOR_RESEARCH_ALL_COLUMNS, row)
+            max_row = con.execute(
+                "SELECT MAX(family_correction_version) FROM factor_research_runs WHERE research_family_id = ?",
+                [decoded["research_family_id"]],
+            ).fetchone()
+        row_ver = int(decoded["family_correction_version"])
+        latest_ver = (
+            int(max_row[0])
+            if (max_row is not None and max_row[0] is not None)
+            else row_ver
+        )
+        decoded["latest_family_correction_version"] = latest_ver
+        decoded["family_correction_is_latest"] = bool(row_ver >= latest_ver)
+        return decoded
+
+    def list_factor_research_runs(
+        self,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        market: Optional[str] = None,
+        research_family_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List factor_research_runs summaries (read_only=True), excluding ic_series_json."""
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        lim = self._require_int_val(limit, "limit", non_negative=False)
+        if lim < 1:
+            raise ValueError("limit must be >= 1")
+        off = self._require_int_val(offset, "offset", non_negative=True)
+
+        where_clauses: List[str] = []
+        params: List[Any] = []
+        if market and market.strip():
+            where_clauses.append("UPPER(market) = UPPER(?)")
+            params.append(market.strip())
+        if research_family_id and research_family_id.strip():
+            where_clauses.append("research_family_id = ?")
+            params.append(research_family_id.strip())
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        cols_sql = ", ".join(self._FACTOR_RESEARCH_LIST_COLUMNS)
+        with self._get_connection(read_only=True) as con:
+            rows = con.execute(
+                f"""
+                WITH ranked_runs AS (
+                    SELECT {cols_sql},
+                           MAX(family_correction_version) OVER (
+                               PARTITION BY research_family_id
+                           ) AS latest_family_correction_version
+                    FROM factor_research_runs
+                )
+                SELECT {cols_sql}, latest_family_correction_version
+                FROM ranked_runs
+                {where_sql}
+                ORDER BY created_at DESC, run_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, lim, off],
+            ).fetchall()
+
+        results: List[Dict[str, Any]] = []
+        for r in rows:
+            decoded = self._decode_factor_research_row(
+                self._FACTOR_RESEARCH_LIST_COLUMNS, r[:-1]
+            )
+            row_ver = int(decoded["family_correction_version"])
+            latest_ver = int(r[-1]) if r[-1] is not None else row_ver
+            decoded["latest_family_correction_version"] = latest_ver
+            decoded["family_correction_is_latest"] = bool(row_ver >= latest_ver)
+            results.append(decoded)
+        return results
+
+    def get_family_run_pvalues(self, research_family_id: str) -> List[Dict[str, Any]]:
+        """Return ordered per-run raw p-values for a research_family_id without double-counting."""
+        if not self.enabled:
+            raise RuntimeError("DuckDBManager is disabled")
+        family_id = str(research_family_id or "").strip()
+        if not family_id:
+            return []
+
+        with self._get_connection(read_only=True) as con:
+            rows = con.execute(
+                """
+                SELECT run_id, family_correction_version, run_pvalues_json
+                FROM factor_research_runs
+                WHERE research_family_id = ?
+                ORDER BY created_at ASC, run_id ASC
+                """,
+                [family_id],
+            ).fetchall()
+
+        return [
+            {
+                "run_id": r[0],
+                "family_correction_version": int(r[1]),
+                "run_pvalues": json.loads(r[2]),
+            }
+            for r in rows
+        ]
 

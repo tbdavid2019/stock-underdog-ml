@@ -16,12 +16,19 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import duckdb
+import numpy as np
 import pytest
 
+from backtest.factor_lab import estimate_rolling_market_beta
+from backtest.paper_rebalancer import bind_strategy_account, run_paper_rebalance
+from backtest.portfolio_backtest import run_portfolio_backtest
+from backtest.rebalance_core import plan_rebalance_session
 from backtest.regime_allocator import AlphaSleeveSpec, RegimeAllocatorSpec, SleeveSignalResult
+from core.market_calendar import MarketCalendar
 from backtest.signal_engine import (
     StrategySpec,
     _filter_bars_pit,
+    _filter_benchmark_bars_pit,
     _load_bars_from_con,
     _load_tw_institutional_pit,
     canonical_json,
@@ -1369,5 +1376,884 @@ def test_multi_sleeve_all_tw_factor_sleeves_and_oos_allocator_kwargs():
             assert meta["sleeve_weights"]["mom"] > 0.2
             for sid in ("mom", "pb", "lv", "inst", "fund"):
                 assert meta["sleeve_results"][sid]["coverage_ratio"] == pytest.approx(1.0)
+        finally:
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(db_path)
+
+
+# ---------------------------------------------------------------------------
+# 7. Task 2.1: Two-Stage Neutralization, Hash Preservation & Rebalance Wiring
+# ---------------------------------------------------------------------------
+
+
+def _us_trading_days_seq(start: date, count: int) -> list[date]:
+    days: list[date] = []
+    cur = start
+    while len(days) < count:
+        if MarketCalendar.is_trading_day(cur, market_or_ticker="US"):
+            days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def _build_neutralization_panel(
+    *,
+    n_days: int = 80,
+    bs_jump_factor: float = 6.0,
+) -> tuple[
+    list[date],
+    list[str],
+    dict[str, str],
+    dict[str, list[dict]],
+    list[dict],
+]:
+    days = _us_trading_days_seq(date(2025, 10, 1), n_days)
+    rng = np.random.default_rng(20260417)
+
+    bm_rets = rng.normal(0.0008, 0.012, size=n_days)
+    bm_bars: list[dict] = []
+    bm_px = 400.0
+    for i, d in enumerate(days):
+        bm_px *= 1.0 + float(bm_rets[i])
+        bm_bars.append(_build_us_bar("SPY", d, bm_px, volume_shares=10_000_000))
+
+    sector_map = {
+        "T1": "TECH",
+        "T2": "TECH",
+        "T3": "TECH",
+        "T4": "TECH",
+        "F1": "FIN",
+        "F2": "FIN",
+        "F3": "FIN",
+        "F4": "FIN",
+        "H1": "HLTH",
+        "H2": "HLTH",
+        "H3": "HLTH",
+        "SOLO": "TINY",
+        "BS_TK": "TECH",
+    }
+    tickers = list(sector_map.keys())
+    beta_targets = {
+        "T1": 1.6, "T2": 1.3, "T3": 1.0, "T4": 0.7,
+        "F1": 1.5, "F2": 1.2, "F3": 0.9, "F4": 0.6,
+        "H1": 1.4, "H2": 1.1, "H3": 0.8,
+        "SOLO": 1.25,
+        "BS_TK": 1.5,
+    }
+    sector_drifts = {"TECH": 0.004, "FIN": -0.002, "HLTH": 0.001, "TINY": 0.003}
+
+    bars_by_ticker: dict[str, list[dict]] = {}
+    for tk in tickers:
+        b_tgt = beta_targets[tk]
+        s_drift = sector_drifts[sector_map[tk]]
+        px = 100.0
+        tk_bars: list[dict] = []
+        for i, d in enumerate(days):
+            eps = float(rng.normal(0.0, 0.003))
+            ret = s_drift + b_tgt * float(bm_rets[i]) + eps
+            px *= max(0.2, 1.0 + ret)
+            if tk == "BS_TK" and i == n_days - 2:
+                px *= bs_jump_factor
+            tk_bars.append(_build_us_bar(tk, d, px, volume_shares=5_000_000))
+        bars_by_ticker[tk] = tk_bars
+    return days, tickers, sector_map, bars_by_ticker, bm_bars
+
+
+def _assert_orthogonal(
+    scores: dict[str, float],
+    sector_map: dict[str, str],
+    betas: dict[str, float | None],
+    *,
+    tol: float = 1e-6,
+) -> None:
+    tks = sorted(scores.keys())
+    z = np.array([scores[tk] for tk in tks], dtype=np.float64)
+    assert np.std(z, ddof=0) > 1e-6
+
+    b_vec = np.array([float(betas[tk]) for tk in tks], dtype=np.float64)
+    b_corr = float(np.corrcoef(z, b_vec)[0, 1])
+    assert abs(b_corr) <= tol
+
+    raw_counts: dict[str, int] = {}
+    for tk in tks:
+        sec = sector_map.get(tk, "_OTHER_")
+        raw_counts[sec] = raw_counts.get(sec, 0) + 1
+    merged = [
+        sector_map.get(tk, "_OTHER_") if raw_counts.get(sector_map.get(tk, "_OTHER_"), 0) >= 2 else "_OTHER_"
+        for tk in tks
+    ]
+    for sec in sorted(set(merged)):
+        ind = np.array([1.0 if s == sec else 0.0 for s in merged], dtype=np.float64)
+        if np.std(ind, ddof=0) > 1e-12:
+            s_corr = float(np.corrcoef(z, ind)[0, 1])
+            assert abs(s_corr) <= tol
+
+
+def test_strategy_spec_neutralization_mode_hash_and_roundtrip():
+    legacy = StrategySpec()
+    assert legacy.neutralization_mode == "none"
+    assert legacy.config_sha256 == "7b612fff029ebb3715045263c975ce7a0a96060f28b84dba3792c128e6474c5d"
+    assert "neutralization_mode" not in legacy.to_dict()
+    assert StrategySpec.from_dict({}) == legacy
+    assert StrategySpec.from_dict({"neutralization_mode": None}) == legacy
+
+    # Plan 1 multi-sleeve spec hash stays bit-identical when neutralization_mode="none"
+    ms_legacy = StrategySpec(
+        strategy_name="ms_p1",
+        market="US",
+        currency="USD",
+        signal_source="multi_sleeve",
+        sleeves=(
+            AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.5),
+            AlphaSleeveSpec(sleeve_id="lv", sleeve_type="low_vol", base_weight=0.5),
+        ),
+    )
+    ms_explicit_none = StrategySpec(
+        strategy_name="ms_p1",
+        market="US",
+        currency="USD",
+        signal_source="multi_sleeve",
+        neutralization_mode="none",
+        sleeves=(
+            AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.5, neutralization_mode="none"),
+            AlphaSleeveSpec(sleeve_id="lv", sleeve_type="low_vol", base_weight=0.5, neutralization_mode="none"),
+        ),
+    )
+    assert ms_legacy.config_sha256 == ms_explicit_none.config_sha256
+    assert "neutralization_mode" not in ms_legacy.to_dict()
+
+    for mode in ("sector", "beta", "sector_beta"):
+        s = StrategySpec(neutralization_mode=mode)
+        d = s.to_dict()
+        assert d["neutralization_mode"] == mode
+        assert s.config_sha256 != legacy.config_sha256
+        restored = StrategySpec.from_dict(d)
+        assert restored == s
+        assert restored.config_sha256 == s.config_sha256
+
+    with pytest.raises(ValueError, match="unsupported neutralization_mode"):
+        StrategySpec(neutralization_mode="invalid_mode")
+    with pytest.raises(ValueError, match="unsupported neutralization_mode"):
+        StrategySpec(neutralization_mode="")
+
+
+def test_factor_composite_sector_beta_neutralization_and_black_swan_exclusion():
+    days, tickers, sector_map, bars_jump, bm_bars = _build_neutralization_panel(bs_jump_factor=6.0)
+    _, _, _, bars_crash, _ = _build_neutralization_panel(bs_jump_factor=0.1)
+    sess_d = days[-1]
+
+    spec = StrategySpec(
+        strategy_name="fc_neut",
+        market="US",
+        currency="USD",
+        signal_source="factor_composite",
+        momentum_lookback_days=20,
+        ma_trend_window=20,
+        vol_window=20,
+        use_macro_regime_gate=False,
+        use_black_swan_filter=False,
+        neutralization_mode="sector_beta",
+    )
+    sigs_jump, bs_jump, _, meta_jump = generate_signals(
+        spec,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_jump,
+        benchmark_bars=bm_bars,
+        sector_map=sector_map,
+        sector_classification_vintage="current_static_snapshot",
+        black_swan_tickers=["BS_TK"],
+    )
+    sigs_crash, _, _, _ = generate_signals(
+        spec,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_crash,
+        benchmark_bars=bm_bars,
+        sector_map=sector_map,
+        sector_classification_vintage="current_static_snapshot",
+        black_swan_tickers=["BS_TK"],
+    )
+
+    assert bs_jump == {"BS_TK"}
+    assert "BS_TK" not in sigs_jump
+    assert "BS_TK" in meta_jump["excluded_tickers"]
+    assert meta_jump["neutralization"]["status"] == "ok"
+    assert meta_jump["neutralization"]["excluded_hard_count"] == 1
+    assert meta_jump["no_lookahead_verified"] is False
+    assert meta_jump["sector_classification_vintage"] == "current_static_snapshot"
+
+    # Black swan outlier excluded BEFORE fitting: +500% vs -90% yields identical signals
+    assert set(sigs_jump.keys()) == set(sigs_crash.keys())
+    for tk in sigs_jump:
+        assert sigs_jump[tk]["z_score"] == pytest.approx(sigs_crash[tk]["z_score"], abs=1e-12)
+
+    betas = {
+        tk: estimate_rolling_market_beta(bars_jump[tk], bm_bars, sess_d, window=60, min_obs=30)
+        for tk in sigs_jump
+    }
+    _assert_orthogonal(
+        {tk: row["z_score"] for tk, row in sigs_jump.items()},
+        sector_map,
+        betas,
+        tol=1e-6,
+    )
+
+    # Explicit PIT-versioned sector vintage preserves no_lookahead_verified=True;
+    # arbitrary non-allowlisted strings (e.g. "pit_sector_v1") MUST set no_lookahead_verified=False.
+    _, _, _, meta_pit = generate_signals(
+        spec,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_jump,
+        benchmark_bars=bm_bars,
+        sector_map=sector_map,
+        sector_classification_vintage="pit_versioned",
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_pit["no_lookahead_verified"] is True
+
+    _, _, _, meta_arb = generate_signals(
+        spec,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_jump,
+        benchmark_bars=bm_bars,
+        sector_map=sector_map,
+        sector_classification_vintage="pit_sector_v1",
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_arb["no_lookahead_verified"] is False
+
+    # Beta-only neutralization preserves no_lookahead_verified=True even with default static vintage string
+    spec_beta = StrategySpec(
+        strategy_name="fc_beta",
+        market="US",
+        currency="USD",
+        signal_source="factor_composite",
+        use_macro_regime_gate=False,
+        use_black_swan_filter=False,
+        neutralization_mode="beta",
+    )
+    sigs_b, _, _, meta_b = generate_signals(
+        spec_beta,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_jump,
+        benchmark_bars=bm_bars,
+        sector_map=sector_map,
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_b["no_lookahead_verified"] is True
+    assert abs(meta_b["neutralization"]["beta_abs_corr"]) <= 1e-6
+    assert "BS_TK" not in sigs_b
+
+
+def test_multi_sleeve_per_sleeve_neutralization_preserves_low_vol_and_composite():
+    days, tickers, sector_map, bars_by_ticker, bm_bars = _build_neutralization_panel(bs_jump_factor=5.0)
+    sess_d = days[-1]
+    macro_obs = {
+        "VIX": [
+            {"observation_date": d, "value": 15.0, "available_at": _us_avail(d), "ingested_at": _us_avail(d)}
+            for d in days
+        ],
+        "HYG_IEF_PRICE_RATIO": [
+            {"observation_date": d, "value": 1.0, "available_at": _us_avail(d), "ingested_at": _us_avail(d)}
+            for d in days
+        ],
+    }
+
+    spec_base = StrategySpec(
+        strategy_name="ms_base",
+        market="US",
+        currency="USD",
+        signal_source="multi_sleeve",
+        use_black_swan_filter=False,
+        sleeves=(
+            AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.6, neutralization_mode="none"),
+            AlphaSleeveSpec(sleeve_id="lv", sleeve_type="low_vol", base_weight=0.4, neutralization_mode="none"),
+        ),
+        regime_allocator=RegimeAllocatorSpec(mode="static"),
+    )
+    _, _, _, meta_base = generate_signals(
+        spec_base,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_bars,
+        macro_observations=macro_obs,
+        sector_map=sector_map,
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_base["no_lookahead_verified"] is True
+
+    # Per-sleeve: momentum neutralized with sector_beta, low_vol stays "none"
+    spec_per_sleeve = StrategySpec(
+        strategy_name="ms_per_sleeve",
+        market="US",
+        currency="USD",
+        signal_source="multi_sleeve",
+        use_black_swan_filter=False,
+        sleeves=(
+            AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.6, neutralization_mode="sector_beta"),
+            AlphaSleeveSpec(sleeve_id="lv", sleeve_type="low_vol", base_weight=0.4, neutralization_mode="none"),
+        ),
+        regime_allocator=RegimeAllocatorSpec(mode="static"),
+    )
+    sigs_ps, _, _, meta_ps = generate_signals(
+        spec_per_sleeve,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_bars,
+        macro_observations=macro_obs,
+        sector_map=sector_map,
+        sector_classification_vintage="current_static_snapshot",
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_ps["no_lookahead_verified"] is False
+    assert meta_ps["sleeve_results"]["mom"]["no_lookahead_verified"] is False
+    assert meta_ps["sleeve_results"]["lv"]["no_lookahead_verified"] is True
+
+    # low_vol sleeve scores remain identical to un-neutralized baseline!
+    assert meta_ps["sleeve_results"]["lv"]["scores"] == meta_base["sleeve_results"]["lv"]["scores"]
+
+    # mom sleeve is neutralized and excludes BS_TK
+    mom_scores = meta_ps["sleeve_results"]["mom"]["scores"]
+    assert "BS_TK" not in mom_scores
+    betas = {
+        tk: estimate_rolling_market_beta(bars_by_ticker[tk], bm_bars, sess_d, window=60, min_obs=30)
+        for tk in mom_scores
+    }
+    _assert_orthogonal(mom_scores, sector_map, betas, tol=1e-6)
+
+    # Explicit allowlisted PIT vintage propagates no_lookahead_verified=True
+    _, _, _, meta_ps_pit = generate_signals(
+        spec_per_sleeve,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_bars,
+        macro_observations=macro_obs,
+        sector_map=sector_map,
+        sector_classification_vintage="pit_versioned",
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_ps_pit["no_lookahead_verified"] is True
+    assert meta_ps_pit["sleeve_results"]["mom"]["no_lookahead_verified"] is True
+
+    _, _, _, meta_ps_arb = generate_signals(
+        spec_per_sleeve,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_bars,
+        macro_observations=macro_obs,
+        sector_map=sector_map,
+        sector_classification_vintage="pit_sector_v1",
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_ps_arb["no_lookahead_verified"] is False
+    assert meta_ps_arb["sleeve_results"]["mom"]["no_lookahead_verified"] is False
+
+    # Composite-level neutralization on multi_sleeve StrategySpec
+    spec_comp = StrategySpec(
+        strategy_name="ms_comp",
+        market="US",
+        currency="USD",
+        signal_source="multi_sleeve",
+        use_black_swan_filter=False,
+        neutralization_mode="sector_beta",
+        sleeves=(
+            AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.6, neutralization_mode="none"),
+            AlphaSleeveSpec(sleeve_id="lv", sleeve_type="low_vol", base_weight=0.4, neutralization_mode="none"),
+        ),
+        regime_allocator=RegimeAllocatorSpec(mode="static"),
+    )
+    sigs_comp, _, _, meta_comp = generate_signals(
+        spec_comp,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_bars,
+        macro_observations=macro_obs,
+        sector_map=sector_map,
+        sector_classification_vintage="current_static_snapshot",
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta_comp["no_lookahead_verified"] is False
+    assert meta_comp["neutralization"]["status"] == "ok"
+    assert "BS_TK" not in sigs_comp
+    _assert_orthogonal(
+        {tk: row["z_score"] for tk, row in sigs_comp.items()},
+        sector_map,
+        betas,
+        tol=1e-6,
+    )
+
+
+def test_two_stage_rebalance_and_backtest_paper_neutralization_wiring():
+    days, tickers, sector_map, bars_by_ticker, bm_bars = _build_neutralization_panel(n_days=85, bs_jump_factor=4.0)
+    sess_d = days[-2]
+    exec_d = days[-1]
+
+    # 1. Two-stage Stage 1 (neutralization + black_swan exclusion) -> Stage 2 (alpha_decay -> ADMM forced_zero)
+    spec_rebal = StrategySpec(
+        strategy_name="two_stage_test",
+        market="US",
+        currency="USD",
+        signal_source="factor_composite",
+        cost_schedule_version="us-equity-v1",
+        top_k=4,
+        min_rank_keep=3,
+        max_single_weight=0.40,
+        max_sector_weight=0.80,
+        use_macro_regime_gate=False,
+        use_black_swan_filter=False,
+        neutralization_mode="sector_beta",
+    )
+    sigs, bs_set, macro_exp, meta = generate_signals(
+        spec_rebal,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_bars,
+        sector_map=sector_map,
+        black_swan_tickers=["BS_TK"],
+    )
+    assert meta["no_lookahead_verified"] is False
+    assert "BS_TK" not in sigs
+
+    ranked = sorted(sigs.keys(), key=lambda tk: (-sigs[tk]["mu_daily"], tk))
+    decayed_tk = ranked[-1]  # rank > min_rank_keep=3 -> triggers alpha_decay_exit
+    pre_bars = {
+        tk: [b for b in bars_by_ticker[tk] if b["date"] < exec_d]
+        for tk in tickers
+    }
+    plan = plan_rebalance_session(
+        account_id="acct_2stage",
+        spec=spec_rebal,
+        decision_session=exec_d,
+        decision_at=market_decision_timestamp(sess_d, "US"),
+        cash=500_000.0,
+        held_positions={
+            "BS_TK": {"quantity": 100.0, "entry_session": days[-10].isoformat()},
+            decayed_tk: {"quantity": 100.0, "entry_session": days[-10].isoformat()},
+        },
+        position_risk_states={},
+        account_risk_state=None,
+        signals_by_ticker=sigs,
+        black_swan_tickers=bs_set,
+        macro_exposure=macro_exp,
+        pre_bars_by_ticker=pre_bars,
+        trading_sessions=days,
+        sector_map=sector_map,
+    )
+    assert "BS_TK" in plan["forced_zero_tickers"]
+    assert decayed_tk in plan["forced_zero_tickers"]
+    assert plan["exit_eval"]["exits"][decayed_tk]["primary_reason"] == "alpha_decay_exit"
+    assert plan["target_weights"]["BS_TK"] == 0.0
+    assert plan["target_weights"][decayed_tk] == 0.0
+
+    # 2. Portfolio backtest & paper rebalancer propagate static sector vintage -> no_lookahead_verified=False
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = os.path.join(tmp, "bt_neut.duckdb")
+        DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(db_path)
+        try:
+            db = DuckDBManager(db_path=db_path)
+            all_rows = [b for tk in tickers for b in bars_by_ticker[tk]] + bm_bars
+            db.append_backtest_daily_bars(all_rows)
+
+            bt_spec = StrategySpec(
+                strategy_name="bt_neut_static",
+                market="US",
+                currency="USD",
+                signal_source="factor_composite",
+                benchmark_ticker="SPY",
+                cost_schedule_version="us-equity-v1",
+                top_k=4,
+                max_single_weight=0.40,
+                max_sector_weight=0.80,
+                use_macro_regime_gate=False,
+                use_black_swan_filter=False,
+                vintage_id="v1",
+                neutralization_mode="sector_beta",
+            )
+            bt_static = run_portfolio_backtest(
+                bt_spec,
+                tickers=tickers,
+                start_date=days[70],
+                end_date=days[-1],
+                db_path=db_path,
+                db_manager=db,
+                sector_map=sector_map,
+                sector_classification_vintage="current_static_snapshot",
+                persist=False,
+            )
+            assert bt_static["no_lookahead_verified"] is False
+            assert bt_static["anti_cheating_flags"]["no_lookahead_verified"] is False
+            assert bt_static["summary"]["disclosures"]["pit_verification"]["no_lookahead_verified"] is False
+
+            bt_pit = run_portfolio_backtest(
+                bt_spec,
+                tickers=tickers,
+                start_date=days[70],
+                end_date=days[-1],
+                db_path=db_path,
+                db_manager=db,
+                sector_map=sector_map,
+                sector_classification_vintage="pit_versioned",
+                persist=False,
+            )
+            # Multi-date portfolio backtest with flat sector_map cannot certify no_lookahead_verified=True
+            assert bt_pit["no_lookahead_verified"] is False
+            assert bt_pit["anti_cheating_flags"]["no_lookahead_verified"] is False
+
+            bt_beta_only = run_portfolio_backtest(
+                StrategySpec(
+                    strategy_name="bt_neut_beta_only",
+                    market="US",
+                    currency="USD",
+                    signal_source="factor_composite",
+                    benchmark_ticker="SPY",
+                    cost_schedule_version="us-equity-v1",
+                    top_k=4,
+                    max_single_weight=0.40,
+                    max_sector_weight=0.80,
+                    use_macro_regime_gate=False,
+                    use_black_swan_filter=False,
+                    vintage_id="v1",
+                    neutralization_mode="beta",
+                ),
+                tickers=tickers,
+                start_date=days[70],
+                end_date=days[-1],
+                db_path=db_path,
+                db_manager=db,
+                sector_map=sector_map,
+                sector_classification_vintage="pit_versioned",
+                persist=False,
+            )
+            assert bt_beta_only["no_lookahead_verified"] is True
+            assert bt_beta_only["anti_cheating_flags"]["no_lookahead_verified"] is True
+
+            bind_strategy_account(db_path, account_id="paper_neut", spec=bt_spec, initial_cash=1_000_000.0)
+            paper_static = run_paper_rebalance(
+                db_path,
+                account_id="paper_neut",
+                decision_session=sess_d,
+                execution_session=exec_d,
+                tickers=tickers,
+                sector_map=sector_map,
+                sector_classification_vintage="current_static_snapshot",
+            )
+            assert paper_static["no_lookahead_verified"] is False
+
+            bind_strategy_account(db_path, account_id="paper_neut_pit", spec=bt_spec, initial_cash=1_000_000.0)
+            paper_pit = run_paper_rebalance(
+                db_path,
+                account_id="paper_neut_pit",
+                decision_session=sess_d,
+                execution_session=exec_d,
+                tickers=tickers,
+                sector_map=sector_map,
+                sector_classification_vintage="pit_versioned",
+            )
+            assert paper_pit["no_lookahead_verified"] is True
+        finally:
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(db_path)
+
+
+def test_benchmark_pit_rejection_and_beta_lookahead_propagation():
+    days, tickers, sector_map, bars_by_ticker, bm_bars = _build_neutralization_panel()
+    sess_d = days[-1]
+    decision_utc = market_decision_timestamp(sess_d, "US").astimezone(UTC)
+
+    # 1. _filter_benchmark_bars_pit rejects missing available_at, and missing ingested_at in live_pit
+    bm_missing_avail = [dict(b) for b in bm_bars]
+    bm_missing_avail[-2]["available_at"] = None
+    filtered_avail, clean_avail = _filter_benchmark_bars_pit(
+        bm_missing_avail, sess_d, decision_utc, "replay_vintage_id"
+    )
+    assert len(filtered_avail) == len(bm_bars) - 1
+    assert clean_avail is True
+
+    bm_missing_ing = [dict(b) for b in bm_bars]
+    bm_missing_ing[-2]["ingested_at"] = None
+    filtered_live_ing, _ = _filter_benchmark_bars_pit(
+        bm_missing_ing, sess_d, decision_utc, "live_pit"
+    )
+    assert len(filtered_live_ing) == len(bm_bars) - 1
+
+    # 2. By default (without allow_backfill_replay=True), benchmark bars with ingested_at > decision_utc
+    # are excluded in BOTH live_pit and replay_vintage_id, and excluded from beta estimation.
+    bm_late_ing = [dict(b) for b in bm_bars]
+    bm_late_ing[-2]["ingested_at"] = decision_utc + timedelta(days=2)
+    filtered_default, clean_default = _filter_benchmark_bars_pit(
+        bm_late_ing, sess_d, decision_utc, "replay_vintage_id"
+    )
+    assert len(filtered_default) == len(bm_bars) - 1
+    assert clean_default is True
+
+    bm_many_late = [dict(b) for b in bm_bars]
+    for b in bm_many_late[30:]:
+        b["ingested_at"] = decision_utc + timedelta(days=2)
+    # Strict PIT / default mode excludes those benchmark bars -> insufficient obs -> None
+    assert estimate_rolling_market_beta(
+        bars_by_ticker["T1"],
+        bm_many_late,
+        sess_d,
+        window=60,
+        min_obs=30,
+        decision_at=decision_utc,
+    ) is None
+
+    # Explicit allow_backfill_replay=True in replay_vintage_id retains ingested_at > decision_utc and sets lookahead_clean=False
+    filtered_rep, clean_rep = _filter_benchmark_bars_pit(
+        bm_late_ing, sess_d, decision_utc, "replay_vintage_id", allow_backfill_replay=True
+    )
+    assert len(filtered_rep) == len(bm_bars)
+    assert clean_rep is False
+
+    # 3. Propagates into generate_factor_signals(..., neutralization_mode="beta", allow_backfill_replay=True) -> no_lookahead_verified=False
+    spec_fc = StrategySpec(
+        strategy_name="fc_beta_pit",
+        market="US",
+        currency="USD",
+        signal_source="factor_composite",
+        use_macro_regime_gate=False,
+        use_black_swan_filter=False,
+        pit_mode="replay_vintage_id",
+        vintage_id="v1",
+        neutralization_mode="beta",
+    )
+    _, _, _, meta_fc_bm = generate_factor_signals(
+        spec_fc,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_late_ing,
+        sector_map=sector_map,
+        black_swan_tickers=["BS_TK"],
+        allow_backfill_replay=True,
+    )
+    assert meta_fc_bm["no_lookahead_verified"] is False
+
+    # Also test stock bar ingested_at > decision_utc consumed in beta estimation -> False
+    bars_late_tk = {tk: [dict(b) for b in tk_bars] for tk, tk_bars in bars_by_ticker.items()}
+    bars_late_tk["T1"][-3]["ingested_at"] = decision_utc + timedelta(days=3)
+    _, _, _, meta_fc_tk = generate_factor_signals(
+        spec_fc,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_late_tk,
+        benchmark_bars=bm_bars,
+        sector_map=sector_map,
+        black_swan_tickers=["BS_TK"],
+        allow_backfill_replay=True,
+    )
+    assert meta_fc_tk["no_lookahead_verified"] is False
+
+    # 4. Propagates into generate_multi_sleeve_signals(..., sleeve neutralization_mode="beta")
+    spec_ms = StrategySpec(
+        strategy_name="ms_beta_pit",
+        market="US",
+        currency="USD",
+        signal_source="multi_sleeve",
+        use_macro_regime_gate=False,
+        use_black_swan_filter=False,
+        pit_mode="replay_vintage_id",
+        vintage_id="v1",
+        neutralization_mode="none",
+        sleeves=(
+            AlphaSleeveSpec(
+                sleeve_id="mom",
+                sleeve_type="momentum",
+                base_weight=1.0,
+                neutralization_mode="beta",
+            ),
+        ),
+        regime_allocator=RegimeAllocatorSpec(mode="static"),
+    )
+    _, _, _, meta_ms_bm = generate_multi_sleeve_signals(
+        spec_ms,
+        sess_d,
+        tickers,
+        bars_by_ticker=bars_by_ticker,
+        benchmark_bars=bm_late_ing,
+        macro_exposure_override=1.0,
+        black_swan_tickers=["BS_TK"],
+        allow_backfill_replay=True,
+    )
+    assert meta_ms_bm["no_lookahead_verified"] is False
+    assert meta_ms_bm["sleeve_results"]["mom"]["no_lookahead_verified"] is False
+
+
+def test_standalone_foundation_model_neutralization_and_metadata():
+    days, tickers, sector_map, bars_by_ticker, bm_bars = _build_neutralization_panel(n_days=85)
+    sess_d = days[-2]
+    target_d = days[-1]
+    issued_utc = market_session_close(sess_d, "US").astimezone(UTC)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fm_neut.duckdb"
+        store = ForecastStore(db_path)
+        store.record_run({"run_id": "run1", "model": "MOIRAI-2", "model_revision": "r1"})
+        for i, tk in enumerate(tickers):
+            pred_px = 500.0 if tk == "BS_TK" else 100.0 * (1.01 + 0.005 * i)
+            store.record_forecast(
+                {
+                    "forecast_id": f"fc_{tk}",
+                    "run_id": "run1",
+                    "ticker": tk,
+                    "market": "US",
+                    "model_name": "MOIRAI-2",
+                    "model_revision": "r1",
+                    "horizon": 1,
+                    "last_complete_bar": sess_d.isoformat(),
+                    "target_date": target_d.isoformat(),
+                    "issued_at": issued_utc.isoformat(),
+                    "created_at": issued_utc.isoformat(),
+                    "current_price": 100.0,
+                    "predicted_price": pred_px,
+                    "target_type": "price",
+                },
+            )
+
+        spec_fm = StrategySpec(
+            strategy_name="fm_neut_test",
+            market="US",
+            currency="USD",
+            signal_source="foundation_model",
+            model_name="MOIRAI-2",
+            model_revision="r1",
+            model_weight_cutoff_date="2024-01-01",
+            use_macro_regime_gate=False,
+            use_black_swan_filter=False,
+            pit_mode="live_pit",
+            neutralization_mode="sector_beta",
+        )
+        sigs, bs_set, _, meta = generate_signals(
+            spec_fm,
+            sess_d,
+            tickers,
+            forecast_store=store,
+            bars_by_ticker=bars_by_ticker,
+            benchmark_bars=bm_bars,
+            sector_map=sector_map,
+            sector_classification_vintage="pit_versioned",
+            black_swan_tickers=["BS_TK"],
+        )
+        assert bs_set == {"BS_TK"}
+        assert "BS_TK" not in sigs
+        assert "BS_TK" in meta["excluded_tickers"]
+        assert meta["neutralization_mode"] == "sector_beta"
+        assert meta["neutralization"]["status"] == "ok"
+        assert meta["neutralization"]["excluded_hard_count"] == 1
+        assert meta["sector_classification_vintage"] == "pit_versioned"
+        assert meta["no_lookahead_verified"] is True
+
+        betas = {
+            tk: estimate_rolling_market_beta(
+                bars_by_ticker[tk],
+                bm_bars,
+                sess_d,
+                window=60,
+                min_obs=30,
+                decision_at=market_decision_timestamp(sess_d, "US"),
+                pit_mode="live_pit",
+            )
+            for tk in sigs
+        }
+        _assert_orthogonal({tk: row["z_score"] for tk, row in sigs.items()}, sector_map, betas, tol=1e-6)
+
+        # Non-allowlisted sector vintage -> no_lookahead_verified=False
+        _, _, _, meta_arb = generate_signals(
+            spec_fm,
+            sess_d,
+            tickers,
+            forecast_store=store,
+            bars_by_ticker=bars_by_ticker,
+            benchmark_bars=bm_bars,
+            sector_map=sector_map,
+            sector_classification_vintage="arbitrary_snapshot",
+            black_swan_tickers=["BS_TK"],
+        )
+        assert meta_arb["no_lookahead_verified"] is False
+
+
+def test_foundation_beta_neutralization_with_black_swan_filter_and_no_con():
+    days, tickers, _, bars_by_ticker, bm_bars = _build_neutralization_panel(n_days=85)
+    sess_d = days[-2]
+    target_d = days[-1]
+    issued_utc = market_session_close(sess_d, "US").astimezone(UTC)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "fm_beta_bs.duckdb")
+        DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(db_path)
+        try:
+            db = DuckDBManager(db_path=db_path)
+            all_rows = [b for tk in tickers for b in bars_by_ticker[tk]] + bm_bars
+            db.append_backtest_daily_bars(all_rows)
+
+            store = ForecastStore(db_path)
+            store.record_run({"run_id": "run_beta", "model": "MOIRAI-2", "model_revision": "r1"})
+            for i, tk in enumerate(tickers):
+                store.record_forecast(
+                    {
+                        "forecast_id": f"fc_beta_{tk}",
+                        "run_id": "run_beta",
+                        "ticker": tk,
+                        "market": "US",
+                        "model_name": "MOIRAI-2",
+                        "model_revision": "r1",
+                        "horizon": 1,
+                        "last_complete_bar": sess_d.isoformat(),
+                        "target_date": target_d.isoformat(),
+                        "issued_at": issued_utc.isoformat(),
+                        "created_at": issued_utc.isoformat(),
+                        "current_price": 100.0,
+                        "predicted_price": 100.0 * (1.01 + 0.004 * i),
+                        "target_type": "price",
+                    },
+                )
+
+            spec_fm = StrategySpec(
+                strategy_name="fm_beta_bs_test",
+                market="US",
+                currency="USD",
+                signal_source="foundation_model",
+                model_name="MOIRAI-2",
+                model_revision="r1",
+                model_weight_cutoff_date="2024-01-01",
+                use_macro_regime_gate=False,
+                use_black_swan_filter=True,
+                pit_mode="live_pit",
+                neutralization_mode="beta",
+                vintage_id="v1",
+            )
+            sigs_mgr, _, _, meta_mgr = generate_foundation_signals(
+                spec_fm,
+                sess_d,
+                tickers,
+                forecast_store=store,
+                db_manager=db,
+                con=None,
+            )
+            assert len(sigs_mgr) == len(tickers)
+            assert meta_mgr["neutralization"]["status"] == "ok"
+            assert abs(meta_mgr["neutralization"]["beta_abs_corr"]) <= 1e-6
+            assert meta_mgr["no_lookahead_verified"] is True
+
+            sigs_path, _, _, meta_path = generate_foundation_signals(
+                spec_fm,
+                sess_d,
+                tickers,
+                db_path=db_path,
+                con=None,
+            )
+            assert len(sigs_path) == len(tickers)
+            assert meta_path["neutralization"]["status"] == "ok"
+            assert abs(meta_path["neutralization"]["beta_abs_corr"]) <= 1e-6
+            assert meta_path["no_lookahead_verified"] is True
         finally:
             DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(db_path)

@@ -263,7 +263,16 @@ def plan_rebalance_session(
     historical_peak_equity: float | None = None,
     manual_kill_switch_reset: bool = False,
 ) -> dict[str, Any]:
-    """Compute exits, kill-switch, ADMM weights, lot-sized orders, and pre-trade risk decisions."""
+    """Compute exits, kill-switch, ADMM weights, lot-sized orders, and pre-trade risk decisions.
+
+    Two-stage ordering eliminates circular dependency between neutralization and exits:
+    - Stage 1 (upstream in `signal_engine`): hard exclusions (`black_swan_tickers`, stale/unpriced/missing-Beta)
+      are removed before cross-sectional neutralization, so `signals_by_ticker` arrives already neutralized.
+    - Stage 2 (here): `ranks` is computed from the final Stage 1 neutralized `signals_by_ticker`,
+      `evaluate_position_exits` evaluates `alpha_decay` (`min_rank_keep`) on those final ranks, and
+      its exits are merged with Stage 1 hard exclusions into `forced_zero` passed to ADMM so
+      forced-zero tickers remain strictly `0.0` without ever feeding back into neutralization.
+    """
     decision_iso = decision_session.isoformat()
     decision_utc_iso = decision_at.astimezone(timezone.utc).isoformat()
     exit_policy = spec.to_exit_policy()
@@ -313,7 +322,8 @@ def plan_rebalance_session(
         decision_at=decision_at,
     )
 
-    # 3. Rank map from signals_by_ticker
+    # 3. Stage 2: Rank map from already-neutralized Stage 1 `signals_by_ticker`,
+    #    then evaluate `alpha_decay` (`min_rank_keep`) and merge into `forced_zero` for ADMM.
     sorted_sig_tks = sorted(
         signals_by_ticker.keys(),
         key=lambda tk: (-float(signals_by_ticker[tk].get("mu_daily", 0.0)), tk),
@@ -339,7 +349,9 @@ def plan_rebalance_session(
         decision_at=decision_at,
     )
     forced_zero: set[str] = set(exit_eval["forced_zero_tickers"])
-    forced_zero.update(tk for tk in black_swan_tickers if tk in active_states)
+    forced_zero.update(
+        tk for tk in black_swan_tickers if tk in active_states or tk in signals_by_ticker
+    )
 
     # 4. Target weights via ADMM (or hold / exit-only if not rebalance day / kill-switch)
     current_weights: dict[str, float] = {}
