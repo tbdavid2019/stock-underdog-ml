@@ -791,63 +791,43 @@ class TestDuckDBManager(unittest.TestCase):
         self.assertEqual(r["potential"], 2.79)
         self.assertEqual(r["timesfm_potential"], 2.79)
 
-    def test_legacy_ma_pullback_rows_canonicalized_across_queries(self):
-        """驗證舊版均線策略列 (含 pullback_type 為 NULL 時) 與新版季線支撐列可正確合併並標準化"""
+    def test_ma_pullback_queries_do_not_misclassify_other_technical_strategies(self):
+        """驗證季線支撐查詢不誤判其他技術策略，且不改寫無關策略的買點標籤"""
         self.mgr.save_predictions_batch([
             {
                 "index_name": "台灣50",
-                "model_name": "舊版均線策略",
-                "strategy_type": "舊版均線策略",
+                "model_name": "突破策略",
+                "strategy_type": "突破策略",
                 "ticker": "2330.TW",
                 "current_price": 980.0,
                 "predicted_price": None,
                 "ma60": 960.0,
                 "pullback_type": None,
                 "timestamp": "2026-10-01T08:00:00+08:00",
-                "tags": "舊版買點 | 土洋合買",
+                "tags": "突破買點 | 土洋合買",
             },
             {
                 "index_name": "台灣50",
                 "model_name": "季線支撐",
                 "strategy_type": "季線支撐",
-                "ticker": "2330.TW",
-                "current_price": 1000.0,
-                "predicted_price": None,
-                "ma60": 980.0,
-                "pullback_type": "MA60 (+2.0%)",
-                "timestamp": "2026-10-10T08:00:00+08:00",
-                "tags": "季線支撐買點",
-            },
-            {
-                "index_name": "台灣50",
-                "model_name": "舊版均線策略",
-                "strategy_type": "舊版均線策略",
                 "ticker": "2317.TW",
                 "current_price": 200.0,
                 "predicted_price": None,
                 "ma60": 195.0,
                 "pullback_type": None,
-                "timestamp": "2026-10-05T08:00:00+08:00",
-                "tags": "舊版買點",
+                "timestamp": "2026-10-10T08:00:00+08:00",
+                "tags": "季線支撐買點",
             },
         ])
 
-        # batch_only=False 應合併 2330.TW 為一筆最新季線支撐列，且 2317.TW 舊列應標準化為季線支撐
-        latest = self.mgr.get_latest_predictions(model_name="季線支撐", batch_only=False)
-        recs = latest["records"]
-        self.assertEqual(len(recs), 2)
-        by_tk = {r["ticker"]: r for r in recs}
-        self.assertEqual(by_tk["2330.TW"]["model_name"], "季線支撐")
-        self.assertEqual(by_tk["2330.TW"]["current_price"], 1000.0)
-        self.assertEqual(by_tk["2317.TW"]["model_name"], "季線支撐")
-        self.assertEqual(by_tk["2317.TW"]["strategy_type"], "季線支撐")
-        self.assertEqual(by_tk["2317.TW"]["tags"], "季線支撐買點")
+        latest_other = self.mgr.get_latest_predictions(model_name="突破策略", batch_only=False)
+        self.assertEqual(len(latest_other["records"]), 1)
+        self.assertEqual(latest_other["records"][0]["model_name"], "突破策略")
+        self.assertEqual(latest_other["records"][0]["tags"], "突破買點 | 土洋合買")
 
-        # get_ma_pullback_candidates 也應涵蓋 pullback_type 為 NULL 的舊版列
         cands = self.mgr.get_ma_pullback_candidates()
         cand_tks = {c["ticker"] for c in cands}
-        self.assertIn("2317.TW", cand_tks)
-        self.assertIn("2330.TW", cand_tks)
+        self.assertEqual(cand_tks, {"2317.TW"})
 
 
 if __name__ == "__main__":

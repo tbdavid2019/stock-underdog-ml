@@ -251,6 +251,19 @@ class TestClefDecisionClient(unittest.TestCase):
         self.assertIn("👑四重共振", state["tags"])
         self.assertTrue(state["institutional"]["is_sync_buy"])
 
+        client = ClefDecisionClient(db=MagicMock())
+        pb_only_state = {
+            "ticker": "2330.TW",
+            "composite_score": 72.0,
+            "models": {},
+            "institutional": {},
+            "technical": {},
+            "tags": ["季線支撐買點"],
+        }
+        verdict = client._evaluate_local_rules(pb_only_state)
+        self.assertEqual(verdict.action_decision, "buy")
+        self.assertEqual(verdict.is_favorable_entry, 0.85)
+
     @patch("requests.post")
     def test_evaluate_stock_malformed_confidence_null_fallback(self, mock_post):
         """驗證上游回傳異常資料（如 confidence: null 或缺少必要欄位）時不會崩潰，而是觸發降級或 fallback"""

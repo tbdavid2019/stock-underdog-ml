@@ -50,7 +50,7 @@
 - **THEN** 每個 fold 皆輸出 `train`、`purged`、`test` 與 `embargo` 索引，下一 fold 之 `train` 不包含前一 fold 之 `embargo` 重疊區間，且輸出分家族校正之多重檢定 p-value 與 median/IQR
 
 ### Requirement: Statistically Robust Four-Pillar Proof Metrics
-系統 SHALL 對有限輸入 fail-closed 並輸出嚴格 JSON（`allow_nan=False`）之指標：OLS CAPM 年化 Alpha（`252` session 慣例）含 Newey-West HAC（`L < N - 2`）與 IR；口徑一致超額報酬 Sharpe/Sortino（MAR=`r_f`、零下行守衛）、Bootstrap 95% CI（`block_length >= max(ceil(N^(1/3)), max_holding_days)`）與單尾 Rademacher 檢定（保留 `p_value_return` 別名）；非負 MDD/Calmar（`< 252` 日或零回撤回 `null`）、交易日水下天數（含右設限標記）與年／月報酬矩陣。
+系統 SHALL 對非有限輸入（`NaN`/`Infinity`/`Null`）fail-closed 並輸出嚴格 JSON（`allow_nan=False`）之指標：OLS CAPM 年化 Alpha（`252` session 慣例）含 Newey-West HAC（`L < N - 2`）與 IR；口徑一致超額報酬 Sharpe/Sortino（MAR=`r_f`、零下行守衛）、Bootstrap 95% CI（`block_length >= max(ceil(N^(1/3)), max_holding_days)`）與單尾 Rademacher 檢定（保留 `p_value_return` 別名）；非負 MDD/Calmar（`< 252` 日或零回撤回 `null`）、交易日水下天數（含右設限標記）與年／月報酬矩陣。
 
 #### Scenario: Autocorrelated daily returns use bounded Newey-West HAC and aligned excess Sharpe CI
 - **WHEN** 多日持有策略存在正序列相關日報酬並對比高相關基準進行 CAPM 與統計檢定

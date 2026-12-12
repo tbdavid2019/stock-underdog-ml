@@ -19,11 +19,13 @@
 - **修正與驗證修補 (`api/routes/predictions.py`, `strategies/registry.py`, `data/duckdb_manager.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
   - 修正 `/api/v1/predictions/history/{ticker}` 對 `ForecastStore.query_records` 的參數下推偵測改以 `inspect.signature` 判斷（支援 `ticker`/`horizon` 或 `**kwargs`），使真實 `ForecastStore`、工廠函式與測試替身皆能正確使用標的與步長過濾。
   - 強化 `StrategyRegistry.create_strategies()`（`strict=True`）：未知或已退役策略鍵值改為明確拋出含遷移指引之 `ValueError`，避免舊版 `ENABLED_STRATEGIES` 設定被靜默忽略。
-  - 於 `DuckDBManager` 補齊舊版均線策略資料列之結構化識別與標準化（合併 `get_latest_predictions` 跨新舊策略身分分區、擴大 `get_ma_pullback_candidates` 涵蓋 `pullback_type` 為空之舊列，並於讀取時統一歸一為「季線支撐」／「季線支撐買點」）。
-  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
+  - 修正 `data/clef_client.py` 本地規則降級判斷，使用子字串匹配偵測「季線支撐」與「季線支撐買點」標籤。
+  - 移除 `DuckDBManager` 過度寬泛的結構啟發式歸一與標籤改寫，避免誤判其他技術策略或無關買點標籤；維持以 `model_name = '季線支撐' OR strategy_type = '季線支撐' OR pullback_type IS NOT NULL` 精確查詢。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含非有限輸入 fail-closed、獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
 
 ### 重要限制揭露
 - 由於 REST 路由、內部報告鍵名與 MCP 工具名稱已由舊代號全面切換為 `/api/v1/predictions/ma-pullback`、`ma_pullback_results` 與 `get_ma_pullback_stocks`（`888-stock-quant` CLI 子指令切換為 `ma-pullback`），舊外部呼叫方若仍使用舊路徑、舊報告字典鍵名或舊工具名稱將無法匹配，需同步升級至最新端點與命名。
+- 舊有 DuckDB 若仍留有早期策略名稱且 `pullback_type` 為空之歷史資料列，需於該資料庫執行一次性的離線資料清洗，系統查詢端不再以欄位缺失推斷策略身分。
 - 歷史已歸檔文件（`openspec/changes/archive/`、過往版本 `CHANGELOG.md` 紀錄）與本地執行日誌（`logs/`）保留歷史原貌未覆寫。
 
 ---
@@ -56,8 +58,9 @@
 - **修正與驗證修補 (`api/routes/predictions.py`, `strategies/registry.py`, `data/duckdb_manager.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
   - 修正 `/api/v1/predictions/history/{ticker}` 對 `ForecastStore.query_records` 的參數下推偵測改以 `inspect.signature` 判斷（支援 `ticker`/`horizon` 或 `**kwargs`），使真實 `ForecastStore`、工廠函式與測試替身皆能正確使用標的與步長過濾。
   - 強化 `StrategyRegistry.create_strategies()`（`strict=True`）：未知或已退役策略鍵值改為明確拋出含遷移指引之 `ValueError`，避免舊版 `ENABLED_STRATEGIES` 設定被靜默忽略。
-  - 於 `DuckDBManager` 補齊舊版均線策略資料列之結構化識別與標準化（合併 `get_latest_predictions` 跨新舊策略身分分區、擴大 `get_ma_pullback_candidates` 涵蓋 `pullback_type` 為空之舊列，並於讀取時統一歸一為「季線支撐」／「季線支撐買點」）。
-  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
+  - 修正 `data/clef_client.py` 本地規則降級判斷，使用子字串匹配偵測「季線支撐」與「季線支撐買點」標籤。
+  - 移除 `DuckDBManager` 過度寬泛的結構啟發式歸一與標籤改寫，避免誤判其他技術策略或無關買點標籤；維持以 `model_name = '季線支撐' OR strategy_type = '季線支撐' OR pullback_type IS NOT NULL` 精確查詢。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含非有限輸入 fail-closed、獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
 
 ### 重要限制揭露
 - 若透過上游反向代理（如 Nginx／Cloudflare）運作且須阻擋特定高頻無頭爬蟲（例如 `meta-webindexer`），仍需搭配邊緣 WAF 或 Nginx 規則攔截，程式層僅負責降低既有公開端點與 Sitemap 暴露之資源消耗。
@@ -84,8 +87,9 @@
 - **修正與驗證修補 (`api/routes/predictions.py`, `strategies/registry.py`, `data/duckdb_manager.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
   - 修正 `/api/v1/predictions/history/{ticker}` 對 `ForecastStore.query_records` 的參數下推偵測改以 `inspect.signature` 判斷（支援 `ticker`/`horizon` 或 `**kwargs`），使真實 `ForecastStore`、工廠函式與測試替身皆能正確使用標的與步長過濾。
   - 強化 `StrategyRegistry.create_strategies()`（`strict=True`）：未知或已退役策略鍵值改為明確拋出含遷移指引之 `ValueError`，避免舊版 `ENABLED_STRATEGIES` 設定被靜默忽略。
-  - 於 `DuckDBManager` 補齊舊版均線策略資料列之結構化識別與標準化（合併 `get_latest_predictions` 跨新舊策略身分分區、擴大 `get_ma_pullback_candidates` 涵蓋 `pullback_type` 為空之舊列，並於讀取時統一歸一為「季線支撐」／「季線支撐買點」）。
-  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
+  - 修正 `data/clef_client.py` 本地規則降級判斷，使用子字串匹配偵測「季線支撐」與「季線支撐買點」標籤。
+  - 移除 `DuckDBManager` 過度寬泛的結構啟發式歸一與標籤改寫，避免誤判其他技術策略或無關買點標籤；維持以 `model_name = '季線支撐' OR strategy_type = '季線支撐' OR pullback_type IS NOT NULL` 精確查詢。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含非有限輸入 fail-closed、獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
 
 ### 重要限制揭露
 - 本階段不連接任何真實券商實盤下單 API，模擬盤與回測皆於本機處理且強制標示 `simulated: true`。

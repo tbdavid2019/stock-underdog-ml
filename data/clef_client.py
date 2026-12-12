@@ -447,7 +447,11 @@ class ClefDecisionClient:
         rr = _safe_float(models.get("risk_reward_ratio"), 0.0)
 
         is_sync_buy = bool(institutional.get("is_sync_buy") or "土洋合買" in tags)
-        has_pullback = bool(technical.get("pullback_type") or state.get("pullback_type") or "季線支撐" in tags)
+        has_pullback = bool(
+            technical.get("pullback_type")
+            or state.get("pullback_type")
+            or any("季線支撐" in str(t) for t in tags)
+        )
 
         if primary_pot <= -5.0 or (primary_pot < 0 and tfm_pot < 0 and composite_score < 50):
             action = "avoid"
