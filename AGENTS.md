@@ -57,6 +57,7 @@
 
 - 修 bug 或改變行為前，先新增會重現問題的測試。
 - 保持每次變更小而可回滾；完成一個切片就測試與提交。
+- **三方強制 Code Review 閘門（Push 前必做）**：每次準備 `git push` 至遠端前，必須分別執行 **`codex`（`codex review`）**、**`opencode`（`opencode run`）** 與 **`omp`（`omp -p --no-session`）** 三個獨立 Code Review 檢查所有變動（對比 `origin/main` 與工作樹）；**必須將所有 P0 與 P1 問題修正並重新驗證至零 P0、零 P1 為止**，才允許推上遠端。
 - 每次 `git push` 後**必須主動確認 GitHub Actions（如 `gh run list` / `gh run watch`）執行結果為成功（綠燈）**；禁止未確認 CI 狀態即視為完成，若有任何 job 失敗必須立即查看失敗日誌並修復至全數通過。
 - Supabase 寫入前必須通過嚴格 JSON 驗證。
 - `answerbook` 榜單每次執行優先抓最新資料；只有上游抓取失敗時才使用快取。

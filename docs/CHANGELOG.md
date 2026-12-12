@@ -10,7 +10,7 @@
 
 ### 變更項目
 - **重寫專案開發憲章 (`AGENTS.md`)**：
-  - 明確訂定本專案為「機構級多策略／多因子量化對沖基金與多因子 ETF 系統」，補齊嚴格 PIT 雙軌倉儲、多 Alpha 袖套與 Regime Meta-Allocator、防作弊統計證明（Newey-West HAC Alpha、Bootstrap CI、Purged + Embargoed Walk-Forward、FDR 校正）、同源調倉閉環與專業金融命名鐵律。
+  - 明確訂定本專案為「機構級多策略／多因子量化對沖基金與多因子 ETF 系統」，補齊嚴格 PIT 雙軌倉儲、多 Alpha 袖套與 Regime Meta-Allocator、防作弊統計證明（Newey-West HAC Alpha、Bootstrap CI、Purged + Embargoed Walk-Forward、FDR 校正）、同源調倉閉環、專業金融命名鐵律，以及推送遠端前必經 `codex` / `opencode` / `omp` 三方 Code Review 並清零 P0/P1 之強制閘門。
 - **徹底移除舊有非專業策略命名並統一正名為 `ma_pullback`（「季線支撐」）**：
   - 將策略模組由 `strategies/xuantie.py` 重構為 `strategies/ma_pullback.py`（`MAPullbackStrategy`，註冊鍵 `"ma_pullback"`，策略名稱 `"季線支撐"`，標籤 `"季線支撐買點"`）。
   - 同步更新 `core/config.py`（`ENABLED_STRATEGIES` 與 `STRATEGY_WEIGHTS`）、`pipeline/orchestrator.py`、`evaluators/composite_evaluator.py`（`ma_pullback_results`）、`evaluators/formatter.py`、`evaluators/ai_narrative.py`、`database.py`、`data/duckdb_manager.py`（`get_ma_pullback_candidates`，保留 `pullback_type IS NOT NULL` 以向下相容舊版 DuckDB 歷史列）、`data/clef_client.py`、`supabase_schema.sql`。
