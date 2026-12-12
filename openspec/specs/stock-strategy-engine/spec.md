@@ -20,19 +20,19 @@ The system SHALL require all stock selection and prediction strategies to inheri
 The system SHALL provide a centralized `StrategyRegistry` allowing arbitrary new strategies to be registered via decorators or class discovery and enabled via configuration without modifying the pipeline runner.
 
 #### Scenario: Enabling registered strategies via configuration
-- **WHEN** user configures `ENABLED_STRATEGIES=["xuantie", "lstm", "custom_momentum"]`
+- **WHEN** user configures `ENABLED_STRATEGIES=["ma_pullback", "lstm", "custom_momentum"]`
 - **THEN** pipeline dynamically instantiates and executes only the configured strategies
 
 #### Scenario: Strategy feature requirements declaration
 - **WHEN** a strategy specifies required lookback periods or indicators
 - **THEN** data pipeline guarantees the necessary data is preloaded before strategy execution
 
-### Requirement: XuanTie Swing Strategy Implementation
-The system SHALL evaluate the XuanTie moving average strategy (major trend filter via MA60 slope + minor pullback filter via MA60/MA120 tolerance).
+### Requirement: MA60/MA120 Trend Pullback Strategy Implementation
+The system SHALL evaluate the MA60/MA120 trend pullback strategy (`ma_pullback`, major trend filter via MA60 slope + minor pullback filter via MA60/MA120 tolerance).
 
-#### Scenario: XuanTie buy point matched
+#### Scenario: MA pullback buy point matched
 - **WHEN** MA60 is sloped upwards over the lookback window and price is within the tolerance band of MA60 or MA120
-- **THEN** XuanTie strategy flags is_hit as True and specifies the pullback type
+- **THEN** `ma_pullback` strategy flags is_hit as True and specifies the pullback type
 
 ### Requirement: Macro and Sector Aware Strategy Implementations
 The system SHALL provide `SectorRotationStrategy` and `InstitutionalFlowStrategy` conforming to `BaseStrategy` to evaluate sector momentum and institutional accumulation alongside technical and ML models.

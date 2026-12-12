@@ -115,7 +115,7 @@ Quant API Commands (zero Python required):
   macro              Market macro regime & circuit-breaker risk score
   resonance          Multi-model resonance stocks (--index TW_TOP50 --limit 15)
   screen             Screener (--direction bull --models 2 --pe any --potential 5 --limit 20)
-  xuantie            Xuantie MA pullback setups (--index TW_TOP50 --limit 15)
+  ma-pullback        MA60/MA120 trend pullback setups (--index TW_TOP50 --limit 15)
   query <ticker>     Prediction history & price summary (--limit 30)
   align <ticker>     Cross-market & institutional chip alignment
   resolve <query>    Resolve Chinese/English company name to ticker
@@ -395,8 +395,8 @@ async function handleApiCommand(command, args, flags, context) {
     return formatTableOrJson(data, flags, out, (d) => JSON.stringify(d, null, 2));
   }
 
-  if (command === 'xuantie') {
-    const data = await apiRequest(baseUrl, '/api/v1/predictions/xuantie', {
+  if (command === 'ma-pullback') {
+    const data = await apiRequest(baseUrl, '/api/v1/predictions/ma-pullback', {
       ...reqOpts,
       query: { index_name: flags.index, limit: flags.limit },
     });

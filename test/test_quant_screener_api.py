@@ -114,7 +114,7 @@ class TestQuantScreenerAPI(unittest.TestCase):
             "/api/v1/predictions/tri-bullish?index_name=台灣50,SP500&limit=5",
             "/api/v1/predictions/dual-bullish?index_name=台灣50,SP500&limit=5",
             "/api/v1/predictions/dual-bearish?index_name=台灣50,SP500&limit=5",
-            "/api/v1/predictions/xuantie?index_name=台灣50,SP500&limit=5",
+            "/api/v1/predictions/ma-pullback?index_name=台灣50,SP500&limit=5",
             "/api/v1/predictions/timestral/top-bullish?index_name=台灣50,SP500&limit=5",
             "/api/v1/predictions/timesfm/top-bullish?index_name=台灣50,SP500&limit=5",
             "/api/v1/predictions/moirai/top-bullish?index_name=台灣50,SP500&limit=5"

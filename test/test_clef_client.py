@@ -17,8 +17,8 @@ class TestClefDecisionClient(unittest.TestCase):
             "ticker": "2330.TW",
             "current_price": 1020.0,
             "composite_score": 85.0,
-            "hit_strategies": ["xuantie", "timestral"],
-            "tags": ["🏆三重共振", "玄鐵買點"],
+            "hit_strategies": ["ma_pullback", "timestral"],
+            "tags": ["🏆三重共振", "季線支撐買點"],
             "fundamentals": {"pe": 21.5, "pb": 4.5},
             "ma60": 1000.0,
             "pullback_type": "MA60",
@@ -223,7 +223,7 @@ class TestClefDecisionClient(unittest.TestCase):
             "foreign_net_5d": 12000.0,
             "trust_net_5d": 4500.0,
             "trust_streak": 5,
-            "tags": "🏆三重共振,玄鐵買點,土洋合買,主流板塊"
+            "tags": "🏆三重共振,季線支撐買點,土洋合買,主流板塊"
         }
         state = ClefDecisionClient.format_stock_state(duckdb_record, macro_regime="bull")
         self.assertEqual(state["ticker"], "2317.TW")
@@ -237,16 +237,16 @@ class TestClefDecisionClient(unittest.TestCase):
         self.assertIn("🏆三重共振", state["tags"])
 
     def test_format_stock_state_pipe_separated_tags(self):
-        """驗證 DuckDB 實際使用的 pipe (' | ') 分隔標籤格式能正確解析並觸發土洋合買與玄鐵訊號"""
+        """驗證 DuckDB 實際使用的 pipe (' | ') 分隔標籤格式能正確解析並觸發土洋合買與季線支撐訊號"""
         record_with_pipes = {
             "ticker": "2330.TW",
             "current_price": 1050.0,
             "potential": 4.5,
-            "tags": "玄鐵買點 | 土洋合買 | 👑四重共振"
+            "tags": "季線支撐買點 | 土洋合買 | 👑四重共振"
         }
         state = ClefDecisionClient.format_stock_state(record_with_pipes)
         self.assertEqual(len(state["tags"]), 3)
-        self.assertIn("玄鐵買點", state["tags"])
+        self.assertIn("季線支撐買點", state["tags"])
         self.assertIn("土洋合買", state["tags"])
         self.assertIn("👑四重共振", state["tags"])
         self.assertTrue(state["institutional"]["is_sync_buy"])

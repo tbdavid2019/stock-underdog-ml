@@ -99,7 +99,7 @@ class TestCacheAuditEnhancements(unittest.TestCase):
             "timesfm_potential": 4.1,
             "risk_reward_ratio": 2.1,
             "is_sync_buy": True,
-            "strategy_type": ["玄鐵重劍", "Timestral", "土洋合買"]
+            "strategy_type": ["季線支撐", "Timestral", "土洋合買"]
         }
 
         call_count = 0

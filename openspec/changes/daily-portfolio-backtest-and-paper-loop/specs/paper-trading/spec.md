@@ -25,10 +25,12 @@
 - **THEN** 重跑直接讀取凍結意圖快照略過已提交之第 1、2 筆，補完第 3 至 5 筆並冪等重建持倉／帳戶風控狀態，現金、持倉、持有天數與高點淨值完全等同於一次順利完成
 
 ### Requirement: Read-Only Paper Portfolio and Backtest Proof Query API Alignment
-系統 SHALL 提供受速率限制且強制以唯讀資料庫連線（`read_only=True`）執行之 REST 查詢端點：`GET /api/v1/paper/accounts/{account_id}/summary`、`GET /api/v1/paper/accounts/{account_id}/trades`（`limit` 1..200、`offset >= 0`）、`GET /api/v1/paper/accounts/{account_id}/equity-curve`、`GET /api/v1/backtest/runs`（分頁 `limit` 1..100、`offset >= 0`，僅回傳摘要與防作弊旗標不含大型 JSON）與 `GET /api/v1/backtest/runs/{run_id}`（驗證 `run_id` 格式）。
+系統 SHALL 提供受速率限制且強制 `read_only=True` 執行之唯讀查詢端點：`/api/v1/paper/accounts/{account_id}/summary|trades|equity-curve` 與 `/api/v1/backtest/runs`、`/api/v1/backtest/runs/{run_id}`。端點 MUST 採 Fail-Closed 認證、強制 `429 → 422 → 401 → 404 → 503` 狀態碼優先順序、嚴禁寫入或真實下單且通過嚴格 JSON 驗證。
 
-回測端點與未列入 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單之私有帳戶端點預設一律採 Fail-Closed 認證；端點狀態碼優先順序對齊既有規範：**`429`（限流）→ `422`（格式／分頁驗證）→ `401`（未授權且不洩漏資源存在）→ `404`（查無資源或表格未初始化）→ `503`（攔截 `DuckDBBusyError` 與唯讀鎖衝突之 `duckdb.IOException`）**。所有端點嚴禁寫入、重設或真實券商下單，回應全程無 `NaN`/`Infinity`。
+#### Scenario: Paper and backtest pagination and payload bounds
+- **WHEN** 客戶端呼叫 `GET /api/v1/paper/accounts/{account_id}/trades`（`limit` 1..200、`offset >= 0`）或 `GET /api/v1/backtest/runs`（`limit` 1..100、`offset >= 0`），或存取 `summary`、`equity-curve`、`runs/{run_id}`
+- **THEN** 系統僅回傳受控分頁與嚴格 JSON 結果；未列入 `PUBLIC_PAPER_ACCOUNT_IDS` 之私有帳戶與全部回測端點預設強制認證，且清單不含大型曲線與交易明細 JSON
 
 #### Scenario: Private account and backtest endpoints enforce 429 -> 422 -> 401 -> 404 -> 503 precedence
-- **WHEN** 請求超限、帶畸形 `account_id`/`run_id` 或非法 `limit`、未帶憑證存取私有資源、授權後查無資料、或遇唯讀資料庫鎖衝突
-- **THEN** 系統依序精確回傳 HTTP 429、422、401、404 與 503，且回傳嚴格 JSON
+- **WHEN** 請求超限、帶畸形 `account_id`/`run_id` 或非法分頁參數、未帶憑證存取私有資源、授權後查無資料（含表未初始化）、或遇 `DuckDBBusyError` 與唯讀鎖衝突 `duckdb.IOException`
+- **THEN** 系統依序精確回傳 HTTP 429、422、401（不洩漏資源存在）、404 與 503，且回傳無 `NaN`/`Infinity` 之嚴格 JSON

@@ -218,8 +218,8 @@ class AINarrativeEngine:
             pullback = r.get("pullback_type", "MA60")
             overlap_summary.append(f"{ticker}: {pot_str}, 回調支撐 {pullback}, 估值 PE:{pe}/PB:{pb}, 標籤:[{tags}]")
 
-        xuantie_raw = report_data.get("xuantie_results")
-        xuantie_hits = len(xuantie_raw) if xuantie_raw is not None else 0
+        ma_pullback_raw = report_data.get("ma_pullback_results")
+        ma_pullback_hits = len(ma_pullback_raw) if ma_pullback_raw is not None else 0
 
         # 動態抓取各時序模型預測統計與 Top 2
         model_sections = get_report_model_sections(report_data)
@@ -245,7 +245,7 @@ class AINarrativeEngine:
 {macro_info}
 
 【量化數據概況】
-- 技術買點 (季線支撐符合): {xuantie_hits} 支
+- 技術買點 (季線支撐符合): {ma_pullback_hits} 支
 {model_stat_str}{fm_top_str}
 - 【多因子優選清單】重點推薦標的:
 {chr(10).join(['  • ' + s for s in overlap_summary]) if overlap_summary else '  • 本期無多模型一致標的，建議維持防禦觀望'}

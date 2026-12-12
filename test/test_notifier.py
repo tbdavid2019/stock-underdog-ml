@@ -19,7 +19,7 @@ class TestNotifierDual(unittest.TestCase):
                     "current_price": 1005.0,
                     "composite_score": 92.0,
                     "resonance_tier": "👑四重共振",
-                    "tags": ["👑四重共振", "玄鐵買點", "Timestral看漲", "TimesFM看漲"],
+                    "tags": ["👑四重共振", "季線支撐買點", "Timestral看漲", "TimesFM看漲"],
                     "timestral_potential": 5.2,
                     "timesfm_potential": 4.1,
                     "pullback_type": "MA60 (+2.0%)",
@@ -27,7 +27,7 @@ class TestNotifierDual(unittest.TestCase):
                     "pb": 5.0
                 }
             ],
-            "xuantie_results": pd.DataFrame([
+            "ma_pullback_results": pd.DataFrame([
                 {"ticker": "2330.TW", "current_price": 1005.0, "pullback_type": "MA60 (+2.0%)", "pe": 22.0, "pb": 5.0}
             ]),
             "timestral_results": [

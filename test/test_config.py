@@ -14,11 +14,11 @@ class TestConfig(unittest.TestCase):
 
     def test_pipeline_config_defaults(self):
         self.assertEqual(config.pipeline.DEFAULT_PERIOD, "6mo")
-        self.assertIn("xuantie", config.pipeline.ENABLED_STRATEGIES)
+        self.assertIn("ma_pullback", config.pipeline.ENABLED_STRATEGIES)
         self.assertIn("timestral", config.pipeline.ENABLED_STRATEGIES)
         self.assertIn("timesfm", config.pipeline.ENABLED_STRATEGIES)
         self.assertIn("moirai", config.pipeline.ENABLED_STRATEGIES)
-        self.assertAlmostEqual(config.pipeline.STRATEGY_WEIGHTS["xuantie"], 0.30)
+        self.assertAlmostEqual(config.pipeline.STRATEGY_WEIGHTS["ma_pullback"], 0.30)
         self.assertAlmostEqual(config.pipeline.STRATEGY_WEIGHTS["timesfm"], 0.20)
         self.assertAlmostEqual(config.pipeline.STRATEGY_WEIGHTS["timestral"], 0.20)
         self.assertAlmostEqual(config.pipeline.STRATEGY_WEIGHTS["moirai"], 0.15)

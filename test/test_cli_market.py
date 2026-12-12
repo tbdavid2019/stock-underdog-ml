@@ -55,7 +55,7 @@ class TestCLIMarketFiltering(unittest.TestCase):
         mock_macro_tw.return_value = mock_macro_state
         mock_macro_us.return_value = mock_macro_state
 
-        orchestrator = PipelineOrchestrator(enabled_strategies=["xuantie"])
+        orchestrator = PipelineOrchestrator(enabled_strategies=["ma_pullback"])
         orchestrator.run_index_analysis = MagicMock(return_value=MagicMock())
 
         # Test TW market

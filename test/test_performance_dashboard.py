@@ -18,7 +18,7 @@ def test_history_does_not_use_next_available_prediction_as_actual():
         {"timestamp": "2026-01-05T22:00:00Z", "current_price": 100, "model_name": "TimesFM", "predicted_price": 101},
         {"timestamp": "2026-01-08T22:00:00Z", "current_price": 120, "model_name": "TimesFM", "predicted_price": 121},
     ]
-    rows = _computed("dailyHistoryRows", "modelScorecard", {"historyRecords": records})
+    rows = _computed("dailyHistoryRows", "btAuditBadges", {"historyRecords": records})
     # Latest session (rows[0] is 2026-01-08) has no next session, so nextActualPrice and winner must be None
     assert rows[0]["nextActualPrice"] is None
     assert rows[0]["winner"] is None
@@ -28,7 +28,7 @@ def test_history_uses_verified_actual_and_explicit_target_date():
     records = [{"timestamp": "2026-01-05T22:00:00Z", "current_price": 100,
                 "model_name": "TimesFM", "predicted_price": 101,
                 "verification_status": "settled", "target_date": "2026-01-06", "actual_price": 102}]
-    rows = _computed("dailyHistoryRows", "modelScorecard", {"historyRecords": records})
+    rows = _computed("dailyHistoryRows", "btAuditBadges", {"historyRecords": records})
     assert rows[0]["nextDate"] == "2026-01-06"
     assert rows[0]["nextActualPrice"] == 102
 
@@ -42,7 +42,7 @@ def test_history_keeps_per_model_verification_with_its_forecast():
          "model_name": "Timestral", "predicted_price": 103, "verification_status": "pending",
          "target_date": "2026-01-06"},
     ]
-    row = _computed("dailyHistoryRows", "modelScorecard", {"historyRecords": records})[0]
+    row = _computed("dailyHistoryRows", "btAuditBadges", {"historyRecords": records})[0]
     assert row["timesfmErrorPct"] is not None
     assert row["winner"] != "Timestral 勝"
 

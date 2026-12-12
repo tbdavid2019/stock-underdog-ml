@@ -41,7 +41,7 @@ class TestFormatter(unittest.TestCase):
                 "current_price": 1005.0,
                 "composite_score": 92.5,
                 "resonance_tier": "👑四重共振",
-                "tags": ["👑四重共振", "玄鐵買點", "Timestral看漲", "TimesFM看漲", "高盈虧比", "土洋合買", "主流板塊(半導體)", "低PE"],
+                "tags": ["👑四重共振", "季線支撐買點", "Timestral看漲", "TimesFM看漲", "高盈虧比", "土洋合買", "主流板塊(半導體)", "低PE"],
                 "timestral_potential": 5.2,
                 "timesfm_potential": 4.1,
                 "risk_reward_ratio": 2.5,
@@ -54,7 +54,7 @@ class TestFormatter(unittest.TestCase):
                 "current_price": 26.8,
                 "composite_score": 84.0,
                 "resonance_tier": "🏆三重共振",
-                "tags": ["🏆三重共振", "玄鐵買點", "Timestral看漲", "投信連買3天", "低PE", "低PB"],
+                "tags": ["🏆三重共振", "季線支撐買點", "Timestral看漲", "投信連買3天", "低PE", "低PB"],
                 "timestral_potential": 4.1,
                 "timesfm_potential": 0.7,
                 "risk_reward_ratio": 1.2,
@@ -77,7 +77,7 @@ class TestFormatter(unittest.TestCase):
             }
         ]
 
-        self.xuantie_df = pd.DataFrame([
+        self.ma_pullback_df = pd.DataFrame([
             {"ticker": "2330.TW", "current_price": 1005.0, "pullback_type": "MA60 (+2.0%)", "pe": 22.0, "pb": 5.0},
             {"ticker": "2603.TW", "current_price": 195.0, "pullback_type": "MA60 (+3.4%)", "pe": 9.4, "pb": 0.9}
         ])
@@ -94,7 +94,7 @@ class TestFormatter(unittest.TestCase):
 
         self.report_dict = {
             "overlap_candidates": self.candidates,
-            "xuantie_results": self.xuantie_df,
+            "ma_pullback_results": self.ma_pullback_df,
             "timestral_results": self.timestral_results,
             "timesfm_results": self.timesfm_results,
             "macro_state": self.macro,
@@ -277,7 +277,7 @@ class TestFormatter(unittest.TestCase):
         ]
         results = {
             "overlap_candidates": tri_candidates,
-            "xuantie_results": pd.DataFrame(),
+            "ma_pullback_results": pd.DataFrame(),
             "timestral_results": [
                 {"ticker": "2454.TW", "potential": 4.5, "current_price": 1250.0, "predicted_price": 1306.0}
             ],
@@ -308,7 +308,7 @@ class TestFormatter(unittest.TestCase):
         """驗證當無任何推薦股票時的防守提示"""
         empty_results = {
             "overlap_candidates": [],
-            "xuantie_results": pd.DataFrame(),
+            "ma_pullback_results": pd.DataFrame(),
             "timestral_results": [],
             "timesfm_results": [],
             "macro_state": self.macro
@@ -389,7 +389,7 @@ class TestFormatter(unittest.TestCase):
                 "current_price": 1005.0,
                 "composite_score": 95.0,
                 "resonance_tier": "👑雙時序共振",
-                "tags": ["🏆雙模型共振", "玄鐵買點", "TimesFM看漲", "Timestral看漲", "高盈虧比", "土洋合買"],
+                "tags": ["🏆雙模型共振", "季線支撐買點", "TimesFM看漲", "Timestral看漲", "高盈虧比", "土洋合買"],
                 "timesfm_potential": 4.1,
                 "timestral_potential": 4.8,
                 "timestral_p10": 980.0,
@@ -413,7 +413,7 @@ class TestFormatter(unittest.TestCase):
         ]
         results = {
             "overlap_candidates": timestral_candidates,
-            "xuantie_results": self.xuantie_df,
+            "ma_pullback_results": self.ma_pullback_df,
             "timestral_results": timestral_results,
             "timesfm_results": self.timesfm_results,
             "macro_state": self.macro,
@@ -449,7 +449,7 @@ class TestFormatter(unittest.TestCase):
         ]
         results = {
             "overlap_candidates": [],
-            "xuantie_results": pd.DataFrame(),
+            "ma_pullback_results": pd.DataFrame(),
             "timesfm_results": tfm_results,
             "macro_state": self.macro
         }
@@ -492,7 +492,7 @@ class TestFormatter(unittest.TestCase):
         ]
         results = {
             "overlap_candidates": candidates,
-            "xuantie_results": pd.DataFrame(),
+            "ma_pullback_results": pd.DataFrame(),
             "timesfm_results": [],
             "macro_state": self.macro
         }

@@ -28,7 +28,7 @@ app = FastAPI(
     **888 StockQuant 多維量化交易決策系統 REST API**
     
     支援基於 DuckDB 高效能時序資料庫之即時量化訊號查詢：
-    * **玄鐵重劍策略**：MA60/120 均線趨勢回調技術買點
+    * **季線支撐策略**：MA60/120 均線趨勢回調技術買點
     * **時序大模型矩陣**：Timestral-209M、Google TimesFM、MOIRAI-2 等多時序基礎模型預測
     * **量化因子篩選**：方向、模型共識、估值、潛力門檻、均線支撐與三大法人籌碼
     * **美股宏觀門檻**：S&P 500 / VIX / 費城半導體 即時曝險評估
@@ -310,7 +310,7 @@ _DEFAULT_MCP_TOOLS: Tuple[str, ...] = (
     "get_market_macro_regime",
     "screen_quant_stocks",
     "get_triple_resonance_stocks",
-    "get_xuantie_pullback_stocks",
+    "get_ma_pullback_stocks",
     "get_timestral_top_predictions",
     "get_timesfm_top_predictions",
     "get_moirai_top_predictions",
@@ -396,7 +396,7 @@ def get_webmcp_manifest():
     """
     return JSONResponse(content={
         "name": "stock-quant-engine",
-        "description": "888 Stock Quant - 專業級深度學習與多維量化決策平台 (宏觀風控、玄鐵均線、Mistral Timestral-209M、Google TimesFM、Salesforce MOIRAI-2 時序大模型、三大法人籌碼、多維量化篩選、產業鏈圖譜、Polymarket 預測市場、Clef System One 決策大模型、台股 MOPS 重大訊息與月營收因子)",
+        "description": "888 Stock Quant - 專業級深度學習與多維量化決策平台 (宏觀風控、季線支撐均線策略、Mistral Timestral-209M、Google TimesFM、Salesforce MOIRAI-2 時序大模型、三大法人籌碼、多維量化篩選、產業鏈圖譜、Polymarket 預測市場、Clef System One 決策大模型、台股 MOPS 重大訊息與月營收因子)",
         "version": APP_VERSION,
         "transport": "sse",
         "endpoints": {
@@ -414,7 +414,7 @@ def get_llms_txt():
     """
     content = r"""# 888 Stock Quant Platform
 
-> 專業級台美日股深度學習與多維量化決策平台，整合總體經濟宏觀風控、玄鐵均線波段回調、可擴充時序基礎模型動態池（Google TimesFM、Mistral Timestral-209M、Salesforce MOIRAI-2 等持續新增）、三大法人籌碼鎖碼、7 大板塊資金輪動與 2MD 即時財經資訊。
+> 專業級台美日股深度學習與多維量化決策平台，整合總體經濟宏觀風控、季線支撐均線波段回調、可擴充時序基礎模型動態池（Google TimesFM、Mistral Timestral-209M、Salesforce MOIRAI-2 等持續新增）、三大法人籌碼鎖碼、7 大板塊資金輪動與 2MD 即時財經資訊。
 
 > ⚠️ **Mandatory Pre-Use Update Check & Continuous Feature Evolution**:
 > Caller LLM Agents that have installed the `stock-quant` Skill MUST check whether `npx` or the live specification has updates BEFORE running analysis:
@@ -433,7 +433,7 @@ def get_llms_txt():
 - [Active Foundation Models](/api/v1/models): 查詢系統當前啟用之時序大模型清單 (TimesFM, Timestral, MOIRAI-2 等)
 - [Multi-Model Resonance Guidelines](/api/v1/predictions/resonance): 多策略交集共識機制
   - **多模型看多共識 (Multi-Model Consensus)**: 各時序大模型波形共識，同向看漲，目標價綜合加權。
-  - **玄鐵均線波段 (Xuantie Moving Average)**: 「順大勢（MA60/120多頭）、逆小勢（回踩均線支撐）」，精準捕捉波段回踩起漲點。
+  - **季線支撐均線波段 (MA60/120 Pullback)**: 「順大勢（MA60/120多頭）、逆小勢（回踩均線支撐）」，精準捕捉波段回踩起漲點。
   - **高盈虧比 (High Risk/Reward)**: 時序模型 Horizon 預測真實盈虧比 $(P_{50,h} - P_0) / (P_0 - P_{10,h}) \ge 1.5$，具備非對稱獲利防守空間。
 
 ## Quantitative Strategy Endpoints
@@ -446,7 +446,7 @@ def get_llms_txt():
 - [TimesFM Bullish Top Picks](/api/v1/predictions/timesfm/top-bullish): 查詢 Google TimesFM 時序大模型 5 日預測漲幅與盈虧比排行
 - [TimesFM Bearish Defense Picks](/api/v1/predictions/timesfm/top-bearish): 查詢 Google TimesFM 時序大模型 5 日預測跌幅避險/破底防禦排行
 - [MOIRAI-2 Bullish Top Picks](/api/v1/predictions/moirai/top-bullish): 查詢 Salesforce MOIRAI-2 時序大模型 5 日預測漲幅排行
-- [Xuantie Heavy Sword Pullback](/api/v1/predictions/xuantie): 查詢玄鐵重劍策略 MA60 季線 / MA120 半年線趨勢回調技術買點
+- [MA60/120 Trend Pullback](/api/v1/predictions/ma-pullback): 查詢季線支撐策略 MA60 季線 / MA120 半年線趨勢回調技術買點
 - [Latest Batch Snapshot](/api/v1/predictions/latest): 取得全市場最新日報批次數據（含現價、目標價、均線、估值、標籤）
 - [Stock History Trajectory](/api/v1/predictions/history/2330.TW): 查詢個股歷史時序預測軌跡、均線排列與法人籌碼歷程
 - [Resolve Stock Symbol](/api/v1/predictions/resolve/台積電): 將中英文股票名稱（台積電、聯發科、NVDA、Tesla）模糊解析為標準代號
@@ -504,7 +504,7 @@ def get_llms_txt():
 - `get_timestral_top_predictions`: 查詢 Mistral Timestral-209M 時序大模型 5 日漲跌幅排行與蒙地卡羅區間。
 - `get_timesfm_top_predictions`: 查詢 Google TimesFM 時序大模型 5 日漲跌幅排行與盈虧比。
 - `get_moirai_top_predictions`: 查詢 Salesforce MOIRAI-2 時序大模型 5 日預測排行。
-- `get_xuantie_pullback_stocks`: 查詢玄鐵重劍 MA60/120 趨勢回調買點標的。
+- `get_ma_pullback_stocks`: 查詢季線支撐 MA60/120 趨勢回調買點標的。
 - `get_stock_history`: 查詢特定股票歷史時序量化預測軌跡與法人籌碼。
 - `get_latest_market_snapshot`: 取得最新量化日報批次數據快照。
 - `get_top_institutional_flows`: 查詢三大法人買賣超焦點股排行榜。
@@ -578,7 +578,7 @@ def get_llms_full_txt():
    - 🇹🇼 台股市場：加權指數 (`^TWII`) 站穩 MA60/MA20 + 費城半導體 (`^SOX`) + VIX 國際連動。
    - 🇺🇸 美股市場：S&P 500 (`SPY`) 站穩 MA60 + VIX 恐慌指數 + 費城半導體動態風控。
    - 曝險比例：全面多頭 (100%)、多頭回調 (85%)、避險防禦 (30~50%)、極度恐慌 (0%)。當費半破季線時，科技股部位強制上限 30%。
-2. **波段策略 - 玄鐵重劍 (Xuantie Technical Pullback)**:
+2. **波段策略 - 季線支撐 (MA60/120 Technical Pullback)**:
    - 順大勢：MA60 > MA120 或斜率向上。
    - 逆小勢：價格回調至季線/半年線支撐帶（價格在 MA60/120 之 ±3% 內，且未跌破超過 -1%）。
 3. **時序基礎大模型 - Mistral Timestral-209M (Timestral 5-Day Forecast & Monte Carlo Bands)**:
@@ -595,7 +595,7 @@ def get_llms_full_txt():
    - 追蹤 7 大核心板塊 10D (40%) + 15D (30%) + 20D (30%) 動量加權資金流，鎖定市場前 3 大主流板塊。
 7. **多維交集共振架構 (Multi-Model Resonance Hierarchy)**:
    - **多模型看多共識**: TimesFM、Timestral、MOIRAI-2 等多時序大模型波形共識，同向看漲。
-   - **玄鐵均線波段**: 「順大勢、逆小勢」，MA60/120 多頭排列下精準回踩支撐之波段買點。
+   - **季線支撐均線波段**: 「順大勢、逆小勢」，MA60/120 多頭排列下精準回踩支撐之波段買點。
    - **三大法人合買**: 外資與投信 5 日同步買超。
    - **高盈虧比**: 時序大模型盈虧比 $RR \\ge 1.5$。
 
@@ -642,7 +642,7 @@ $$\\text{Score}_{final} = \\text{Score}_{raw} \\times \\text{Exposure}$$
 - `GET /api/v1/predictions/timestral/top-bearish?index_name=...&limit=20`: Mistral Timestral 5日看跌避險榜。
 - `GET /api/v1/predictions/timesfm/top-bullish?index_name=...&limit=20`: Google TimesFM 5日看漲榜與盈虧比。
 - `GET /api/v1/predictions/timesfm/top-bearish?index_name=...&limit=20`: Google TimesFM 5日看跌避險榜。
-- `GET /api/v1/predictions/xuantie?index_name=...&limit=20`: 玄鐵重劍 MA60/120 波段買點。
+- `GET /api/v1/predictions/ma-pullback?index_name=...&limit=20`: 季線支撐 MA60/120 波段買點。
 - `GET /api/v1/predictions/latest?index_name=...&limit=50`: 最新日報完整批次快照。
 - `GET /api/v1/predictions/history/{ticker}?limit=30`: 單一標的歷史預測軌跡與籌碼時序。
 - `GET /api/v1/predictions/resolve/{query}`: 模糊匹配股票名稱並解析為標準代號。
@@ -687,7 +687,7 @@ $$\\text{Score}_{final} = \\text{Score}_{raw} \\times \\text{Exposure}$$
 - FastMCP Server: `mcp_server.py`
 - WebMCP Endpoint: `/mcp/sse`
 - WebMCP Manifest: `/.well-known/mcp.json`
-- Tools (33 Native Tools): `get_market_macro_regime`, `screen_quant_stocks`, `get_triple_resonance_stocks`, `get_timestral_top_predictions`, `get_timesfm_top_predictions`, `get_moirai_top_predictions`, `get_xuantie_pullback_stocks`, `get_stock_history`, `get_latest_market_snapshot`, `get_top_institutional_flows`, `get_broker_trades_for_stock`, `get_company_profile`, `get_company_network`, `get_fed_rate_monitor`, `get_us_earnings_calendar`, `get_economic_calendar`, `get_commodities_summary`, `resolve_stock_ticker`, `get_polymarket_macro_sentiment`, `get_clef_stock_verdict`, `get_upcoming_earnings_calls`, `get_ticker_earnings_calls`, `open_company_network`, `get_company_tenders`, `get_industry_chain`, `get_discovery_signals`, `get_model_performance_scorecard`, `get_watchlist`, `get_market_live_sessions`, `get_signal_alignment`, `get_portfolio_risk_xray`, `get_canary_loader_health`, `get_tw_mops_intel`.
+- Tools (33 Native Tools): `get_market_macro_regime`, `screen_quant_stocks`, `get_triple_resonance_stocks`, `get_timestral_top_predictions`, `get_timesfm_top_predictions`, `get_moirai_top_predictions`, `get_ma_pullback_stocks`, `get_stock_history`, `get_latest_market_snapshot`, `get_top_institutional_flows`, `get_broker_trades_for_stock`, `get_company_profile`, `get_company_network`, `get_fed_rate_monitor`, `get_us_earnings_calendar`, `get_economic_calendar`, `get_commodities_summary`, `resolve_stock_ticker`, `get_polymarket_macro_sentiment`, `get_clef_stock_verdict`, `get_upcoming_earnings_calls`, `get_ticker_earnings_calls`, `open_company_network`, `get_company_tenders`, `get_industry_chain`, `get_discovery_signals`, `get_model_performance_scorecard`, `get_watchlist`, `get_market_live_sessions`, `get_signal_alignment`, `get_portfolio_risk_xray`, `get_canary_loader_health`, `get_tw_mops_intel`.
 
 ## 6. Recommended 4-Step Agent Trading Workflow
 1. **檢查宏觀風控**: 呼叫 `get_market_macro_regime()` 決定整體建議曝險 (0%~100%)。
@@ -729,11 +729,11 @@ def get_webmcp_bridge():
             }
         },
         {
-            name: 'get_xuantie_pullback_stocks',
-            description: '查詢玄鐵重劍策略均線波段回調買點標的',
+            name: 'get_ma_pullback_stocks',
+            description: '查詢季線支撐策略均線波段回調買點標的',
             inputSchema: { type: 'object', properties: { index_name: { type: 'string' }, limit: { type: 'integer' } } },
             execute: async (args) => {
-                let url = '/api/v1/predictions/xuantie?limit=' + (args?.limit || 20);
+                let url = '/api/v1/predictions/ma-pullback?limit=' + (args?.limit || 20);
                 if (args?.index_name) url += '&index_name=' + encodeURIComponent(args.index_name);
                 return JSON.stringify(await (await fetch(url)).json());
             }
@@ -1136,7 +1136,7 @@ def get_ai_plugin_manifest():
         "schema_version": "v1",
         "name_for_model": "stock_quant_engine",
         "name_for_human": "888 Stock Quant",
-        "description_for_model": "888 Stock Quant 專業級深度學習與多維量化決策系統（宏觀風控、玄鐵均線、可擴充時序基礎模型動態池 TimesFM / Timestral / MOIRAI-2、三大法人籌碼、多維量化綜合優選、Polymarket 預測市場）。提供每日台美日股選股清單、目標價預測、法人籌碼鎖碼、均線波段買點與個股歷史走勢查詢。支援 33 大原生 MCP 量化工具、WebMCP 協議與 npx -y 888-stock-quant@latest。",
+        "description_for_model": "888 Stock Quant 專業級深度學習與多維量化決策系統（宏觀風控、季線支撐均線、可擴充時序基礎模型動態池 TimesFM / Timestral / MOIRAI-2、三大法人籌碼、多維量化綜合優選、Polymarket 預測市場）。提供每日台美日股選股清單、目標價預測、法人籌碼鎖碼、均線波段買點與個股歷史走勢查詢。支援 33 大原生 MCP 量化工具、WebMCP 協議與 npx -y 888-stock-quant@latest。",
         "description_for_human": "888 Stock Quant Multi-Strategy Stock Trading Engine and Live Screener.",
         "auth": {
             "type": "none"

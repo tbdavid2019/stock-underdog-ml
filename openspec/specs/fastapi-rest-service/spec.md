@@ -1,18 +1,16 @@
 # fastapi-rest-service Specification
 
 ## Purpose
-TBD - created by archiving change add-fastapi-duckdb-service. Update Purpose after archive.
+Provides read-only and authenticated REST endpoints for querying quantitative stock predictions, multi-strategy signals, macro regimes, institutional flows, risk X-ray, watchlist alerts, and system health metrics.
 
 ## Requirements
 
 ### Requirement: Predictions Query Endpoints
-The system SHALL provide REST endpoints to query quantitative predictions and strategy signals from DuckDB:
-1. `GET /api/v1/predictions/latest`: Query latest snapshot by index with pagination.
-2. `GET /api/v1/predictions/resonance`: Filter multi-strategy overlap and `🏆多維共振` candidates.
-3. `GET /api/v1/predictions/xuantie`: Filter XuanTie MA pullback buy points.
-4. `GET /api/v1/predictions/timestral/top-bullish`: Sort and retrieve top Mistral Timestral predicted gainers.
-5. `GET /api/v1/predictions/timestral/top-bearish`: Sort and retrieve top Mistral Timestral predicted losers.
-6. `GET /api/v1/predictions/history/{ticker}`: Retrieve time-series prediction trajectory.
+The system SHALL provide paginated REST endpoints under `/api/v1/predictions` to query quantitative predictions, multi-strategy resonance, MA60/MA120 trend pullbacks, foundation model rankings, and per-ticker prediction history from DuckDB.
+
+#### Scenario: Core predictions endpoints contract
+- **WHEN** clients query `/api/v1/predictions/latest`, `/api/v1/predictions/resonance`, `/api/v1/predictions/ma-pullback`, `/api/v1/predictions/timestral/top-bullish`, `/api/v1/predictions/timestral/top-bearish`, or `/api/v1/predictions/history/{ticker}`
+- **THEN** each endpoint returns structured `PredictionResponse` JSON filtered by index, model, pullback type, or ticker trajectory
 
 #### Scenario: Querying latest resonance stocks
 - **WHEN** client sends `GET /api/v1/predictions/resonance?min_hits=2`

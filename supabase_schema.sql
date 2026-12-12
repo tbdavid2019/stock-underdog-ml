@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS predictions (
     potential numeric,
     
     -- Dual strategy fields (雙軌策略欄位)
-    strategy_type text,                 -- 策略類型: '玄鐵重劍', 'LSTM預測', '雙重符合', 或 NULL (舊版資料)
+    strategy_type text,                 -- 策略類型: '季線支撐', 'LSTM預測', '雙重符合', 或 NULL (舊版資料)
     
     -- Technical indicators (技術面指標 - 移動平均線)
     ma5 numeric,                        -- MA5 短期均線
@@ -119,7 +119,7 @@ COMMENT ON TABLE predictions IS 'Stock price predictions with backtesting suppor
 COMMENT ON COLUMN predictions.actual_price IS 'Actual stock price observed after prediction period';
 COMMENT ON COLUMN predictions.accuracy IS 'Prediction accuracy: 1.0 = perfect, 0.0 = no better than baseline';
 COMMENT ON COLUMN predictions.percentage_error IS 'Percentage error: (predicted - actual) / actual * 100';
-COMMENT ON COLUMN predictions.strategy_type IS '策略類型: 玄鐵重劍 (MA strategy), LSTM預測 (AI prediction), 雙重符合 (both), or NULL (legacy data)';
+COMMENT ON COLUMN predictions.strategy_type IS '策略類型: 季線支撐 (MA strategy), LSTM預測 (AI prediction), 雙重符合 (both), or NULL (legacy data)';
 COMMENT ON COLUMN predictions.ma60 IS '60-day moving average for trend analysis';
 COMMENT ON COLUMN predictions.pullback_type IS 'Pullback type: MA60回調 or MA120回調';
 COMMENT ON COLUMN predictions.pe IS 'Price-to-Earnings ratio (trailing)';
@@ -142,11 +142,11 @@ COMMENT ON VIEW predictions_to_verify IS 'Predictions that need actual price ver
 --   AND timestamp > NOW() - interval '1 day'
 -- ORDER BY potential DESC;
 
--- 2. Query Xuantie strategy results (MA-based)
+-- 2. Query MA pullback strategy results (MA-based)
 -- SELECT ticker, current_price, ma5, ma60, ma120, 
 --        pullback_type, pe, pb, timestamp
 -- FROM predictions
--- WHERE strategy_type = '玄鐵重劍'
+-- WHERE strategy_type = '季線支撐'
 --   AND timestamp > NOW() - interval '1 day'
 -- ORDER BY timestamp DESC;
 

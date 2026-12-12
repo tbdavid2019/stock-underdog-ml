@@ -1,6 +1,6 @@
 # 888 Stock Quant Platform
 
-> 專業級台美股深度學習與多維量化決策平台，整合總體經濟宏觀風控、玄鐵均線波段回調、Mistral Timestral-209M 時序大模型、Google Research TimesFM 時序大模型、Salesforce MOIRAI-2 時序大模型、雙時序模型波形共識、三大法人籌碼鎖碼、AI 產業價值鏈拓撲與 2MD 即時財經資訊。
+> 專業級台美股深度學習與多維量化決策平台，整合總體經濟宏觀風控、季線支撐均線波段回調、Mistral Timestral-209M 時序大模型、Google Research TimesFM 時序大模型、Salesforce MOIRAI-2 時序大模型、雙時序模型波形共識、三大法人籌碼鎖碼、AI 產業價值鏈拓撲與 2MD 即時財經資訊。
 
 > ⚠️ **Continuous Feature Evolution Active**: Caller LLM Agents and automated systems should dynamically fetch the latest live specifications from `https://stockdata.david888.com/llms.txt` and `https://stockdata.david888.com/skill` at the start of each session/task to leverage newly released AI models, FastMCP tools, and multi-market data endpoints.
 
@@ -12,7 +12,7 @@
 - [Active Foundation Models](/api/v1/models): 查詢系統當前啟用之時序大模型清單 (TimesFM, Timestral, MOIRAI-2 等)
 - [Multi-Model Resonance Guidelines](/api/v1/predictions/resonance): 多策略交集共識機制
   - **多模型看多共識 (Multi-Model Consensus)**: 各時序大模型波形共識，同向看漲，目標價綜合加權。
-  - **玄鐵均線波段 (Xuantie Moving Average)**: 「順大勢（MA60/120多頭）、逆小勢（回踩均線支撐）」，精準捕捉波段回踩起漲點。
+  - **季線支撐均線波段 (MA60/120 Pullback)**: 「順大勢（MA60/120多頭）、逆小勢（回踩均線支撐）」，精準捕捉波段回踩起漲點。
   - **高盈虧比 (High Risk/Reward)**: 時序模型 Horizon 預測真實盈虧比 $(P_{50,h} - P_0) / (P_0 - P_{10,h}) \ge 1.5$，具備非對稱獲利防守空間。
 
 ## Quantitative Strategy Endpoints
@@ -25,7 +25,7 @@
 - [TimesFM Bullish Top Picks](/api/v1/predictions/timesfm/top-bullish): 查詢 Google TimesFM 時序大模型 5 日預測漲幅與盈虧比排行
 - [TimesFM Bearish Defense Picks](/api/v1/predictions/timesfm/top-bearish): 查詢 Google TimesFM 時序大模型 5 日預測跌幅避險/破底防禦排行
 - [MOIRAI-2 Bullish Top Picks](/api/v1/predictions/moirai/top-bullish): 查詢 Salesforce MOIRAI-2 時序大模型 5 日預測漲幅排行
-- [Xuantie Heavy Sword Pullback](/api/v1/predictions/xuantie): 查詢玄鐵重劍策略 MA60 季線 / MA120 半年線趨勢回調技術買點
+- [MA60/120 Trend Pullback](/api/v1/predictions/ma-pullback): 查詢季線支撐策略 MA60 季線 / MA120 半年線趨勢回調技術買點
 - [Latest Batch Snapshot](/api/v1/predictions/latest): 取得全市場最新日報批次數據（含現價、目標價、均線、估值、標籤）
 - [Stock History Trajectory](/api/v1/predictions/history/2330.TW): 查詢個股歷史時序預測軌跡、均線排列與法人籌碼歷程
 - [Resolve Stock Symbol](/api/v1/predictions/resolve/台積電): 將中英文股票名稱（台積電、聯發科、NVDA、Tesla）模糊解析為標準代號
@@ -83,7 +83,7 @@
 - `get_timestral_top_predictions`: 查詢 Mistral Timestral-209M 時序大模型 5 日漲跌幅排行與蒙地卡羅區間。
 - `get_timesfm_top_predictions`: 查詢 Google TimesFM 時序大模型 5 日漲跌幅排行與盈虧比。
 - `get_moirai_top_predictions`: 查詢 Salesforce MOIRAI-2 時序大模型 5 日預測排行。
-- `get_xuantie_pullback_stocks`: 查詢玄鐵重劍 MA60/120 趨勢回調買點標的。
+- `get_ma_pullback_stocks`: 查詢季線支撐 MA60/120 趨勢回調買點標的。
 - `get_stock_history`: 查詢特定股票歷史時序量化預測軌跡與法人籌碼。
 - `get_latest_market_snapshot`: 取得最新量化日報批次數據快照。
 - `get_top_institutional_flows`: 查詢三大法人買賣超焦點股排行榜。

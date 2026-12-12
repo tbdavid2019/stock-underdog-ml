@@ -1,17 +1,17 @@
 """
-Unit tests for strategies.xuantie
+Unit tests for strategies.ma_pullback
 """
 import unittest
 import pandas as pd
 import numpy as np
 from strategies.base import StockContext
-from strategies.xuantie import XuanTieStrategy
+from strategies.ma_pullback import MAPullbackStrategy
 
 
-class TestXuanTieStrategy(unittest.TestCase):
+class TestMAPullbackStrategy(unittest.TestCase):
 
     def setUp(self):
-        self.strategy = XuanTieStrategy(lookback=10, tolerance=0.05)
+        self.strategy = MAPullbackStrategy(lookback=10, tolerance=0.05)
 
     def test_insufficient_data(self):
         df = pd.DataFrame({"Close": [100.0] * 20})
@@ -38,7 +38,7 @@ class TestXuanTieStrategy(unittest.TestCase):
         res = self.strategy.evaluate(ctx)
 
         self.assertTrue(res.is_hit)
-        self.assertIn("玄鐵買點", res.tags)
+        self.assertIn("季線支撐買點", res.tags)
         self.assertIn("MA60", res.signals["pullback_type"])
         self.assertEqual(res.metrics["pe"], 18.0)
 

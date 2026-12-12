@@ -1,6 +1,6 @@
 ---
 name: stock-quant
-description: 888 Stock Quant 專業級深度學習與多維量化決策大腦（宏觀風控、玄鐵均線、可擴充時序基礎模型動態池 TimesFM / Timestral / MOIRAI-2、三大法人籌碼、多維綜合優選、Polymarket 預測市場與 AI 產業鏈）。提供每日台美日股選股清單、目標價預測、法人籌碼鎖碼、均線波段買點與個股歷史走勢查詢。
+description: 888 Stock Quant 專業級深度學習與多維量化決策大腦（宏觀風控、季線支撐均線、可擴充時序基礎模型動態池 TimesFM / Timestral / MOIRAI-2、三大法人籌碼、多維綜合優選、Polymarket 預測市場與 AI 產業鏈）。提供每日台美日股選股清單、目標價預測、法人籌碼鎖碼、均線波段買點與個股歷史走勢查詢。
 ---
 
 # 888 Stock Quant Agent Skill
@@ -19,11 +19,11 @@ description: 888 Stock Quant 專業級深度學習與多維量化決策大腦（
 >
 > ### Multi-Agent 安裝與零依賴 CLI 速查 (`888-stock-quant`)
 > - **一鍵安裝 / 自動偵測全 Agent**：`npx -y 888-stock-quant@latest install`（自動偵測並寫入 `~/.gemini/skills`、`~/.codex/skills`、`~/.config/opencode/skills`、`~/.claude/skills`、`~/.hermes/skills`、`~/.openclaw/workspace/skills` 與跨代理共享 `~/.agents/skills`）
-> - **零 Python 直查量化端點**：支援 `macro`、`resonance`、`screen`、`xuantie`、`query <ticker>`、`align <ticker>`、`resolve <name>`、`xray <tickers...>`、`sessions`、`canary`（皆支援 `--json`）。
+> - **零 Python 直查量化端點**：支援 `macro`、`resonance`、`screen`、`ma-pullback`、`query <ticker>`、`align <ticker>`、`resolve <name>`、`xray <tickers...>`、`sessions`、`canary`（皆支援 `--json`）。
 
 ## 1. 概述 (Overview)
 
-本 Skill 提供專業級的量化投資決策與標的篩選能力。底層整合 **嵌入式 DuckDB 高速時序資料庫**、**可擴充多時序基礎模型動態池（Google TimesFM、Mistral Timestral-209M、Salesforce MOIRAI-2 等持續擴充）**、**玄鐵重劍中長線均線波段系統**、**三大法人籌碼追蹤** 以及 **美台日大盤宏觀風控（Macro Regime）**。
+本 Skill 提供專業級的量化投資決策與標的篩選能力。底層整合 **嵌入式 DuckDB 高速時序資料庫**、**可擴充多時序基礎模型動態池（Google TimesFM、Mistral Timestral-209M、Salesforce MOIRAI-2 等持續擴充）**、**季線支撐中長線均線波段系統**、**三大法人籌碼追蹤** 以及 **美台日大盤宏觀風控（Macro Regime）**。
 
 無論是透過 **MCP Tools**、**WebMCP**、**`npx 888-stock-quant` CLI** 或是 **FastAPI REST 端點**，Agent 皆可獲取最新最精確的量化數據並進行操盤解讀。
 
@@ -35,7 +35,7 @@ description: 888 Stock Quant 專業級深度學習與多維量化決策大腦（
 | :--- | :--- | :--- |
 | **多策略綜合優選 (Resonance)** | `composite_score`, `tags` | **高信心綜合交集**：動態整合技術面均線支撐、法人籌碼鎖碼、基本面估值與目前啟用之時序大模型看漲共識（模型持續擴充，以實際啟用池與回測績效為準）。 |
 | **時序基礎模型動態池** | `potential` (%), `p10`, `p50`, `p90`, `risk_reward_ratio` | **多模型短線預測 (T+1 ~ 5日)**：涵蓋 Google TimesFM、Mistral Timestral、Salesforce MOIRAI-2 及未來新增模型（透過 `/api/v1/models` 查詢）。以 `P50` 評估預期空間、`P10` 作下行防守、`P90` 作上行參考，真實盈虧比 `RR >= 1.5` 具非對稱優勢。 |
-| **玄鐵均線波段** | `pullback_type` (MA60/120) | **波段操作 (2-4週)**：多頭趨勢（順大勢）中股價精準回踩季線 (MA60) 或半年線 (MA120) 不破（逆小勢）之起漲買點。 |
+| **季線支撐均線波段** | `pullback_type` (MA60/120) | **波段操作 (2-4週)**：多頭趨勢（順大勢）中股價精準回踩季線 (MA60) 或半年線 (MA120) 不破（逆小勢）之起漲買點。 |
 | **三大法人籌碼** | `trust_net_5d`, `foreign_net_5d` | **主力籌碼鎖碼**：`投信連買N天` (Streak >= 3) 或 `土洋合買` (外資投信同步買超)。 |
 | **宏觀風控** | `macro_regime`, `exposure` | **資金水位控制**：根據加權指數/SPY 季線、VIX 恐慌指數、SOX 費半動態調整倉位 (0% ~ 100%)。 |
 
@@ -59,7 +59,7 @@ graph TD
    - 呼叫 `get_triple_resonance_stocks()`（相容端點，回傳多策略綜合優選交集清單）或 `screen_quant_stocks(models=...)` 依自選啟用模型進行交集篩選。
    - 搭配 `get_model_performance_scorecard()` 確認近期各時序基礎模型之真實驗證命中率與誤差表現。
 3. **Step 3: 依風格補充候選標的**
-   - **波段型投資人**：呼叫 `get_xuantie_pullback_stocks()`（尋找回踩 MA60/120 買點）。
+   - **波段型投資人**：呼叫 `get_ma_pullback_stocks()`（尋找回踩 MA60/120 買點）。
    - **時序大模型動量與風控型投資人**：依序或擇優呼叫 `get_timestral_top_predictions()`、`get_timesfm_top_predictions()`、`get_moirai_top_predictions()`（看漲榜與盈虧比）。
    - **防守避險觀察**：將上述端點之 `direction='bearish'` 用於檢視下行破底風險警示。
 4. **Step 4: 個股診斷與多源訊號一致度確認**
@@ -74,7 +74,7 @@ graph TD
 | `get_market_macro_regime` | `market`, `index_name` | 台美股大盤情境、VIX 指數、季線狀態、建議曝險百分比 (0~100%) |
 | `screen_quant_stocks` | `direction`, `models`, `pe_range`, `min_potential`, `risk_reward`, `ma60`, `institutional`, `index_name`, `limit` | 多維度自訂量化篩選器（方向、時序模型動態多選、PE 估值、潛力門檻、盈虧比、均線支撐、法人合買） |
 | `get_triple_resonance_stocks` | `index_name`, `limit` | 多策略綜合優選與多模型交集清單（向下相容工具名稱） |
-| `get_xuantie_pullback_stocks` | `index_name`, `pullback_type`, `limit` | 玄鐵重劍 MA60/MA120 回調買點清單 |
+| `get_ma_pullback_stocks` | `index_name`, `pullback_type`, `limit` | 季線支撐 MA60/MA120 回調買點清單 |
 | `get_timestral_top_predictions` | `index_name`, `direction`, `limit` | Mistral Timestral-209M 時序大模型預測漲跌幅排行、P10/P90 蒙地卡羅風控區間 |
 | `get_timesfm_top_predictions` | `index_name`, `direction`, `limit` | Google TimesFM 時序大模型漲跌幅排行與盈虧比 (Risk/Reward) |
 | `get_moirai_top_predictions` | `index_name`, `direction`, `limit` | Salesforce MOIRAI-2 時序大模型 5 日預測漲跌幅排行與分位數區間 |
@@ -147,7 +147,7 @@ graph TD
 - `POST /api/v1/earnings-call/sync` - 觸發後台同步跨市場法說會並入庫 DuckDB
 - `GET /api/v1/predictions/screen` - 多維量化自訂篩選器（方向、模型動態複選、PE、潛力、盈虧比、均線、法人）
 - `GET /api/v1/predictions/resonance` - 多策略綜合優選交集名單（相容端點）
-- `GET /api/v1/predictions/xuantie` - 玄鐵均線買點
+- `GET /api/v1/predictions/ma-pullback` - 季線支撐均線買點
 - `GET /api/v1/predictions/timestral/top-bullish` - Mistral Timestral 5日看漲榜與蒙地卡羅區間
 - `GET /api/v1/predictions/timestral/top-bearish` - Mistral Timestral 5日避險看跌榜
 - `GET /api/v1/predictions/timesfm/top-bullish` - Google TimesFM 5日看漲榜與盈虧比

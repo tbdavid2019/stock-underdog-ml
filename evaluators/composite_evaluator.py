@@ -13,7 +13,7 @@ class EvaluationReport:
     strategy_results: Dict[str, List[StrategyResult]]  # strategy_key -> list of results
     overlap_candidates: List[Dict[str, Any]] = field(default_factory=list)
     ranked_stocks: List[Dict[str, Any]] = field(default_factory=list)
-    xuantie_results: pd.DataFrame = field(default_factory=pd.DataFrame)
+    ma_pullback_results: pd.DataFrame = field(default_factory=pd.DataFrame)
     timestral_results: List[Dict[str, Any]] = field(default_factory=list)
     timesfm_results: List[Dict[str, Any]] = field(default_factory=list)
     moirai_results: List[Dict[str, Any]] = field(default_factory=list)
@@ -31,7 +31,7 @@ class CompositeEvaluator:
         min_overlap_count: int = 2
     ):
         self.weights = weights or {
-            "xuantie": 0.30,
+            "ma_pullback": 0.30,
             "timesfm": 0.20,
             "timestral": 0.20,
             "moirai": 0.15,
@@ -67,12 +67,12 @@ class CompositeEvaluator:
                 all_tickers.add(res.ticker)
 
         # 2. Build Legacy DataFrames / Lists for backward compatibility
-        # XuanTie legacy df
-        xuantie_hits = []
-        if "xuantie" in strategy_outputs:
-            for r in strategy_outputs["xuantie"]:
+        # MA pullback df
+        ma_pullback_hits = []
+        if "ma_pullback" in strategy_outputs:
+            for r in strategy_outputs["ma_pullback"]:
                 if r.is_hit:
-                    xuantie_hits.append({
+                    ma_pullback_hits.append({
                         "ticker": r.ticker,
                         "current_price": r.current_price,
                         "signal": True,
@@ -89,7 +89,7 @@ class CompositeEvaluator:
                         "forward_pe": r.metrics.get("forward_pe"),
                         "ev_ebitda": r.metrics.get("ev_ebitda")
                     })
-        xuantie_df = pd.DataFrame(xuantie_hits) if xuantie_hits else pd.DataFrame()
+        ma_pullback_df = pd.DataFrame(ma_pullback_hits) if ma_pullback_hits else pd.DataFrame()
 
         # Timestral list (Mistral AI 209M)
         timestral_results_list = []
@@ -213,14 +213,14 @@ class CompositeEvaluator:
                     fund_score += 5.0
 
             # Check specific strategies
-            xuantie_res = strats.get("xuantie")
+            ma_pullback_res = strats.get("ma_pullback")
             timestral_res = strats.get("timestral")
             timesfm_res = strats.get("timesfm")
             moirai_res = strats.get("moirai")
             inst_res = strats.get("institutional")
             sector_res = strats.get("sector_rotation") or strats.get("sector")
 
-            if xuantie_res and xuantie_res.is_hit:
+            if ma_pullback_res and ma_pullback_res.is_hit:
                 combined_tags.append("季線支撐")
 
             # Dynamic Model Plugin Tags (零硬編碼，動態遍歷 ModelPluginRegistry)
@@ -268,21 +268,21 @@ class CompositeEvaluator:
                 if sec_meta.get("is_top_sector"):
                     combined_tags.append(f"主流板塊({sec_meta.get('sector', '')})")
 
-            hit_xuantie = bool(xuantie_res and xuantie_res.is_hit)
+            hit_ma_pullback = bool(ma_pullback_res and ma_pullback_res.is_hit)
             hit_inst = bool(inst_res and inst_res.is_hit)
             hit_sector = bool(sector_res and sector_res.is_hit)
 
             # Quadruple / Multi-factor Confluence
-            is_quad_resonance = hit_xuantie and hit_inst and hit_both_fm
+            is_quad_resonance = hit_ma_pullback and hit_inst and hit_both_fm
             is_triple_resonance = False
             if not is_quad_resonance:
-                if hit_xuantie and hit_inst and hit_any_fm:
+                if hit_ma_pullback and hit_inst and hit_any_fm:
                     is_triple_resonance = True
-                elif hit_xuantie and hit_both_fm:
+                elif hit_ma_pullback and hit_both_fm:
                     is_triple_resonance = True
                 elif hit_inst and hit_both_fm:
                     is_triple_resonance = True
-                elif hit_sector and ((hit_xuantie and hit_inst) or ((hit_xuantie or hit_inst) and hit_any_fm)):
+                elif hit_sector and ((hit_ma_pullback and hit_inst) or ((hit_ma_pullback or hit_inst) and hit_any_fm)):
                     is_triple_resonance = True
 
             # Foundation Model Potentials & Positive Gate Evaluation
@@ -310,7 +310,7 @@ class CompositeEvaluator:
 
             # Must have at least one primary directional signal (Technical buy or FM bullish hit)
             has_primary_signal = bool(
-                (xuantie_res and xuantie_res.is_hit) or
+                (ma_pullback_res and ma_pullback_res.is_hit) or
                 (timestral_res and timestral_res.is_hit) or
                 (timesfm_res and timesfm_res.is_hit) or
                 (moirai_res and moirai_res.is_hit)
@@ -430,9 +430,9 @@ class CompositeEvaluator:
                 "risk_reward_ratio": best_rr,
             }
 
-            if xuantie_res:
-                entry["ma60"] = xuantie_res.metrics.get("ma60")
-                entry["pullback_type"] = xuantie_res.signals.get("pullback_type", "")
+            if ma_pullback_res:
+                entry["ma60"] = ma_pullback_res.metrics.get("ma60")
+                entry["pullback_type"] = ma_pullback_res.signals.get("pullback_type", "")
             if timestral_res:
                 entry["timestral_potential"] = timestral_res.potential
                 entry["timestral_predicted_price"] = timestral_res.predicted_price
@@ -508,7 +508,7 @@ class CompositeEvaluator:
             strategy_results=strategy_outputs,
             overlap_candidates=overlap_candidates,
             ranked_stocks=ranked_stocks,
-            xuantie_results=xuantie_df,
+            ma_pullback_results=ma_pullback_df,
             timestral_results=timestral_results_list,
             timesfm_results=timesfm_results_list,
             moirai_results=moirai_results_list,

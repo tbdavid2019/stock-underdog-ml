@@ -62,10 +62,10 @@ class PipelineConfig:
     INDEX_CACHE_MAX_AGE_DAYS: int = 90
     DEFAULT_DEVICE: str = os.getenv("DEVICE", "auto")
     ENABLED_STRATEGIES: List[str] = [
-        s.strip().lower() for s in os.getenv("ENABLED_STRATEGIES", "xuantie,timesfm,timestral,moirai").split(",") if s.strip()
+        s.strip().lower() for s in os.getenv("ENABLED_STRATEGIES", "ma_pullback,timesfm,timestral,moirai").split(",") if s.strip()
     ]
     STRATEGY_WEIGHTS: Dict[str, float] = {
-        "xuantie": 0.30,
+        "ma_pullback": 0.30,
         "timesfm": 0.20,
         "timestral": 0.20,
         "moirai": 0.15,

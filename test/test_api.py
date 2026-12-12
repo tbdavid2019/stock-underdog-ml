@@ -80,8 +80,8 @@ class TestFastAPIService(unittest.TestCase):
             },
             {
                 "index_name": "台灣50",
-                "model_name": "玄鐵重劍",
-                "strategy_type": "玄鐵重劍",
+                "model_name": "季線支撐",
+                "strategy_type": "季線支撐",
                 "ticker": "1216.TW",
                 "current_price": 76.0,
                 "ma60": 74.0,
@@ -90,7 +90,7 @@ class TestFastAPIService(unittest.TestCase):
                 "period": "6mo",
                 "timestamp": now_ts,
                 "macro_regime": "全面多頭",
-                "tags": "玄鐵買點"
+                "tags": "季線支撐買點"
             }
         ]
         cls.db.save_predictions_batch(sample_records)
@@ -134,8 +134,8 @@ class TestFastAPIService(unittest.TestCase):
         data = resp.json()
         self.assertTrue(data["success"])
 
-    def test_xuantie_endpoint(self):
-        resp = self.client.get("/api/v1/predictions/xuantie")
+    def test_ma_pullback_endpoint(self):
+        resp = self.client.get("/api/v1/predictions/ma-pullback")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertTrue(data["success"])

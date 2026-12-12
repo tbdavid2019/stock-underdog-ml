@@ -48,7 +48,7 @@ class TestDuckDBManager(unittest.TestCase):
         self.assertEqual(df.iloc[0]["potential"], 5.0)
 
     def test_save_dual_strategy_results(self):
-        xuantie_df = pd.DataFrame([{
+        ma_pullback_df = pd.DataFrame([{
             "ticker": "2330.TW", "current_price": 1000.0, "ma60": 980.0, "pullback_type": "MA60 (+2.0%)", "pe": 22.0, "pb": 5.0
         }])
         timestral_results = [{
@@ -59,7 +59,7 @@ class TestDuckDBManager(unittest.TestCase):
         }])
 
         results_dict = {
-            "xuantie_results": xuantie_df,
+            "ma_pullback_results": ma_pullback_df,
             "timestral_results": timestral_results,
             "overlap_results": overlap_df
         }
@@ -133,13 +133,13 @@ class TestDuckDBManager(unittest.TestCase):
         self.assertGreaterEqual(res["records"][0]["age_hours"], 0.0)
 
     def test_get_latest_candidate_snapshot_merges_strategies(self):
-        """驗證同一批次中玄鐵、Timestral、TimesFM、多維共振列能完整合併為單一 snapshot"""
+        """驗證同一批次中季線支撐、Timestral、TimesFM、多維共振列能完整合併為單一 snapshot"""
         ts = "2026-10-08T10:00:00"
         records = [
             {
                 "index_name": "台灣50",
-                "model_name": "玄鐵重劍",
-                "strategy_type": "玄鐵重劍",
+                "model_name": "季線支撐",
+                "strategy_type": "季線支撐",
                 "ticker": "2330.TW",
                 "current_price": 1000.0,
                 "pullback_type": "MA60 (+2.0%)",
@@ -147,7 +147,7 @@ class TestDuckDBManager(unittest.TestCase):
                 "pe": 22.0,
                 "pb": 5.0,
                 "timestamp": ts,
-                "tags": "玄鐵買點"
+                "tags": "季線支撐買點"
             },
             {
                 "index_name": "台灣50",
@@ -202,7 +202,7 @@ class TestDuckDBManager(unittest.TestCase):
         self.assertEqual(snap["composite_score"], 88.5)
         self.assertIn("土洋合買", snap["tags"])
         self.assertIn("👑四重共振", snap["tags"])
-        self.assertIn("玄鐵買點", snap["tags"])
+        self.assertIn("季線支撐買點", snap["tags"])
 
     def test_get_latest_candidate_snapshot_preserves_zero_score(self):
         """驗證當儲存的綜合評分為 0.0 (例如宏觀風控曝險歸零) 時，不會被誤當缺失資料覆蓋為合成正分"""
@@ -288,18 +288,18 @@ class TestDuckDBManager(unittest.TestCase):
         self.assertNotIn("STALE", tickers, "轉為防守的 STALE 標的不應入榜，且不應回溯取得前一天的共振記錄")
 
     def test_get_resonance_candidates_multiple_strategy_rows_in_batch(self):
-        """驗證當最新批次中包含同一標的之非共振策略列 (如玄鐵、Timestral) 與共振列時，共振篩選優先於排序，不會漏失標的"""
+        """驗證當最新批次中包含同一標的之非共振策略列 (如季線支撐、Timestral) 與共振列時，共振篩選優先於排序，不會漏失標的"""
         ts = "2026-10-08T12:00:00"
         records = [
             {
                 "index_name": "台灣50",
-                "model_name": "玄鐵重劍",
-                "strategy_type": "玄鐵重劍",
+                "model_name": "季線支撐",
+                "strategy_type": "季線支撐",
                 "ticker": "2454.TW",
                 "current_price": 1200.0,
                 "potential": None,
                 "timestamp": ts,
-                "tags": "玄鐵買點"
+                "tags": "季線支撐買點"
             },
             {
                 "index_name": "台灣50",

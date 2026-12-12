@@ -120,7 +120,7 @@ def get_duckdb():
 @router.get("/latest", response_model=PredictionResponse, summary="取得最新量化日報批次預測與指標")
 def get_latest_predictions(
     index_name: Optional[str] = Query(None, description="指數篩選 (台灣50, 台灣中型100, S&P500)"),
-    model_name: Optional[str] = Query(None, description="策略篩選 (玄鐵重劍, Timestral, TimesFM, MOIRAI-2, 多維共振)"),
+    model_name: Optional[str] = Query(None, description="策略篩選 (季線支撐, Timestral, TimesFM, MOIRAI-2, 多維共振)"),
     batch_only: bool = Query(True, description="是否僅回傳最新執行批次 (預設: True；設為 False 則回傳各標的歷史最新一筆)"),
     limit: int = Query(50, ge=1, le=500, description="回傳數量"),
     offset: int = Query(0, ge=0, description="分頁偏移量"),
@@ -276,8 +276,8 @@ def screen_quant_candidates(
     return response_obj
 
 
-@router.get("/xuantie", response_model=PredictionResponse, summary="查詢玄鐵重劍技術面均線回調買點")
-def get_xuantie_candidates(
+@router.get("/ma-pullback", response_model=PredictionResponse, summary="查詢季線支撐技術面均線回調買點")
+def get_ma_pullback_candidates(
     index_name: Optional[str] = Query(None, description="指數篩選"),
     pullback_type: Optional[str] = Query(None, description="均線回調篩選 (MA60, MA120)"),
     limit: int = Query(50, ge=1, le=200, description="回傳數量上限"),
@@ -286,12 +286,12 @@ def get_xuantie_candidates(
     """
     篩選處於中長期多頭趨勢且當前股價剛好回踩 MA60 季線或 MA120 半年線之支撐買點標的。
     """
-    cache_key = f"xuantie_{_normalize_index_name(index_name)}_{pullback_type}_{limit}"
+    cache_key = f"ma_pullback_{_normalize_index_name(index_name)}_{pullback_type}_{limit}"
     cached = _get_from_cache(cache_key)
     if cached is not None:
         return cached
 
-    records = db.get_xuantie_candidates(index_name=index_name, pullback_type=pullback_type, limit=limit)
+    records = db.get_ma_pullback_candidates(index_name=index_name, pullback_type=pullback_type, limit=limit)
     response_obj = _build_prediction_response(records, db)
     _set_in_cache(cache_key, response_obj)
     return response_obj
@@ -426,7 +426,7 @@ def get_ticker_history(
     try:
         store = ForecastStore(db.db_path, read_only=True)
         now_iso = datetime.now(timezone.utc).isoformat()
-        if isinstance(store, ForecastStore):
+        if isinstance(ForecastStore, type) and isinstance(store, ForecastStore):
             evidence = store.query_records(
                 as_of=now_iso,
                 ticker=resolved["ticker"],

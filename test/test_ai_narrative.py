@@ -12,7 +12,7 @@ class TestAINarrativeEngine(unittest.TestCase):
         engine = AINarrativeEngine()
         macro = MacroState(regime_name="全面多頭 (Strong Bull)", exposure=1.0, vix=15.2)
         sample_report = {
-            "xuantie_results": [{"ticker": "2330.TW"}],
+            "ma_pullback_results": [{"ticker": "2330.TW"}],
             "timestral_results": [{"ticker": "2330.TW"}],
             "overlap_results": [{
                 "ticker": "2330.TW",
@@ -34,7 +34,7 @@ class TestAINarrativeEngine(unittest.TestCase):
         engine = AINarrativeEngine()
         macro = MacroState(regime_name="多頭回調 (Bull Pullback)", exposure=0.85, vix=17.5)
         sample_report = {
-            "xuantie_results": [],
+            "ma_pullback_results": [],
             "timestral_results": [],
             "overlap_results": []
         }
@@ -49,7 +49,7 @@ class TestAINarrativeEngine(unittest.TestCase):
         engine = AINarrativeEngine()
         macro = MacroState(regime_name="全面多頭 (Strong Bull)", exposure=1.0, vix=14.0)
         sample_report = {
-            "xuantie_results": [{"ticker": "2330.TW"}],
+            "ma_pullback_results": [{"ticker": "2330.TW"}],
             "timestral_results": [{"ticker": "2330.TW", "potential": 4.5}],
             "timesfm_results": [
                 {"ticker": "2330.TW", "potential": 5.8, "risk_reward_ratio": 2.6},
@@ -83,7 +83,7 @@ class TestAINarrativeEngine(unittest.TestCase):
         engine = AINarrativeEngine()
         macro = MacroState(regime_name="全面多頭 (Strong Bull)", exposure=1.0, vix=14.0)
         sample_report = {
-            "xuantie_results": [{"ticker": "2330.TW"}],
+            "ma_pullback_results": [{"ticker": "2330.TW"}],
             "timesfm_results": [
                 {"ticker": "2330.TW", "potential": 5.8, "risk_reward_ratio": 2.6}
             ],

@@ -1,27 +1,26 @@
 """
-XuanTie Heavy Sword Strategy (玄鐵重劍平均線策略).
-Core concept: Major Trend Upwards (顺大势) + Minor Pullback Buy Point (逆小势).
+MA Pullback Strategy (季線支撐／均線趨勢回調策略).
+Core concept: Major Trend Upwards (MA60 upward slope) + Minor Pullback Support (MA60/MA120).
 """
 import logging
-from typing import Tuple, Dict, Any, Optional
+from typing import Tuple
 import pandas as pd
-import numpy as np
 
 from strategies.base import BaseStrategy, StockContext, StrategyResult
 from strategies.registry import register_strategy
 
-logger = logging.getLogger("stock_app.strategies.xuantie")
+logger = logging.getLogger("stock_app.strategies.ma_pullback")
 
 
-@register_strategy("xuantie")
-class XuanTieStrategy(BaseStrategy):
+@register_strategy("ma_pullback")
+class MAPullbackStrategy(BaseStrategy):
     """
-    玄鐵重劍波段選股策略
+    季線支撐／均線趨勢回調選股策略
     Filter 1 (大勢向上): MA60 過去 lookback 天內向上傾斜且當前價格在 MA60 之上
-    Filter 2 (小勢回調): 當前價格回調接近 MA120 或 MA60 (±tolerance)
+    Filter 2 (均線回調): 當前價格回調接近 MA120 或 MA60 (±tolerance)
     """
 
-    name: str = "玄鐵重劍"
+    name: str = "季線支撐"
     category: str = "technical"
     required_lookback: int = 70
 
@@ -32,7 +31,7 @@ class XuanTieStrategy(BaseStrategy):
     def _check_major_trend_up(self, df: pd.DataFrame) -> bool:
         if len(df) < self.lookback + 1 or "MA60" not in df.columns:
             return False
-        
+
         recent = df.tail(self.lookback + 1)
         ma60_curr = recent["MA60"].iloc[-1]
         ma60_past = recent["MA60"].iloc[0]
@@ -115,7 +114,7 @@ class XuanTieStrategy(BaseStrategy):
 
         tags = []
         if is_hit:
-            tags.append("玄鐵買點")
+            tags.append("季線支撐買點")
             tags.append(pullback_type)
 
         score = 80.0 if is_hit else (40.0 if major_up else 0.0)

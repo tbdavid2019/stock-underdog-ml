@@ -177,8 +177,8 @@ export const ApiClient = {
             url = '/api/v1/predictions/dual-bullish?limit=' + limit;
         } else if (strategy === 'dual_bearish') {
             url = '/api/v1/predictions/dual-bearish?limit=' + limit;
-        } else if (strategy === 'xuantie') {
-            url = '/api/v1/predictions/xuantie?limit=' + limit;
+        } else if (strategy === 'ma_pullback') {
+            url = '/api/v1/predictions/ma-pullback?limit=' + limit;
         } else if (strategy === 'timesfm_bullish') {
             url = '/api/v1/predictions/timesfm/top-bullish?limit=' + limit;
         } else if (strategy === 'moirai_bullish') {

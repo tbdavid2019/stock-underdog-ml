@@ -119,14 +119,14 @@ class SupabaseManager:
         timestamp = get_current_timestamp()
         all_data = []
         
-        # 1. 保存玄鐵策略結果
-        xuantie_df = results.get('xuantie_results', pd.DataFrame())
-        if isinstance(xuantie_df, pd.DataFrame) and not xuantie_df.empty:
-            for idx, row in xuantie_df.iterrows():
+        # 1. 保存季線支撐策略結果
+        ma_pullback_df = results.get('ma_pullback_results', pd.DataFrame())
+        if isinstance(ma_pullback_df, pd.DataFrame) and not ma_pullback_df.empty:
+            for idx, row in ma_pullback_df.iterrows():
                 record = {
                     "index_name": index_name,
-                    "model_name": "玄鐵重劍",
-                    "strategy_type": "玄鐵重劍",
+                    "model_name": "季線支撐",
+                    "strategy_type": "季線支撐",
                     "ticker": row['ticker'],
                     "current_price": float(row['current_price']),
                     "predicted_price": None,

@@ -7,7 +7,7 @@
 [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-tbdavid2019%2Fstock--underdog--ml-blue.svg?logo=docker&logoColor=white)](https://hub.docker.com/r/tbdavid2019/stock-underdog-ml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_3.0-blue.svg)](LICENSE)
 
-現代化、高擴充性、生產級 **AI 深度學習與多維量化交易決策系統**。整合 **美股宏觀門檻**、**玄鐵均線技術分析**、**Mistral Timestral-209M**、**Google TimesFM 3.0**、**Salesforce MOIRAI-2**、**7 大板塊資金輪動**、**台股三大法人籌碼鎖碼**、**自選 6 維度量化篩選器 (方向、時序模型多選、估值、潛力門檻、均線與法人合買)**、**3 級 Fallback LLM 操盤解讀**、**Clef-Flash System One 決策大模型**、**本地 DuckDB 列式時序庫**、**台灣企業集團股權網絡**、**台股 MOPS 重訊與月營收因子** 與 **33 大 FastMCP / WebMCP 工具服務**。
+現代化、高擴充性、生產級 **AI 深度學習與多維量化交易決策系統**。整合 **美股宏觀門檻**、**季線支撐均線趨勢分析**、**Mistral Timestral-209M**、**Google TimesFM 3.0**、**Salesforce MOIRAI-2**、**7 大板塊資金輪動**、**台股三大法人籌碼鎖碼**、**自選 6 維度量化篩選器 (方向、時序模型多選、估值、潛力門檻、均線與法人合買)**、**3 級 Fallback LLM 操盤解讀**、**Clef-Flash System One 決策大模型**、**本地 DuckDB 列式時序庫**、**台灣企業集團股權網絡**、**台股 MOPS 重訊與月營收因子** 與 **33 大 FastMCP / WebMCP 工具服務**。
 
 ---
 
@@ -47,7 +47,7 @@ graph TD
     end
 
     subgraph S2 [Stage 2: 模組化多策略矩陣]
-        Pool --> ST1[🗡️ 玄鐵重劍: MA60/120 趨勢回調買點]
+        Pool --> ST1[季線支撐: MA60/120 趨勢回調買點]
         Pool --> ST2[Timestral: Mistral 時序大模型 209M]
         Pool --> ST3[TimesFM 3.0: Google 時序大模型 Zero-Shot]
         Pool --> ST4[MOIRAI-2: Salesforce 時序大模型池]
@@ -301,7 +301,7 @@ graph TD
 
 1. `get_market_macro_regime`: 總經風控與建議曝險比例 (0~100%)。
 2. `get_triple_resonance_stocks`: 查詢多策略綜合優選與動態時序模型交集個股（相容工具名稱）。
-3. `get_xuantie_pullback_stocks`: 玄鐵重劍 MA60/120 波段回踩買點標的。
+3. `get_ma_pullback_stocks`: 季線支撐 MA60/120 波段回踩買點標的。
 4. `get_timestral_top_predictions`: Mistral Timestral 209M 隔日 (T+1) 預測漲跌榜、分位數區間 (P10/P90) 與盈虧比。
 5. `get_timesfm_top_predictions`: Google Research TimesFM 3.0 隔日 (T+1) 預測漲跌榜與真實盈虧比 (Risk/Reward)。
 6. `get_stock_history`: 個股時序預測軌跡與法人籌碼。
@@ -359,7 +359,7 @@ npx -y 888-stock-quant@latest resonance --index TW_TOP50 --limit 10
 | `/api/v1/decision/health` | `GET` | Clef 3 級決策端點健康度檢查 (create360 / aiurl.tw / jev) |
 | `/api/v1/predictions/latest` | `GET` | 查詢多指數最新各標的現價、預測價、均線數據、PE/PB 估值與籌碼 |
 | `/api/v1/predictions/resonance` | `GET` | 篩選多策略綜合優選與動態時序模型交集股（相容端點） |
-| `/api/v1/predictions/xuantie` | `GET` | 篩選 **玄鐵重劍技術買點**（回測 MA60 季線 / MA120 半年線） |
+| `/api/v1/predictions/ma-pullback` | `GET` | 篩選 **季線支撐技術買點**（回測 MA60 季線 / MA120 半年線） |
 | `/api/v1/predictions/timestral/top-bullish` | `GET` | 查詢 **Mistral Timestral 預測漲幅 TOP N** 看漲榜與盈虧比 |
 | `/api/v1/predictions/timestral/top-bearish` | `GET` | 查詢 **Mistral Timestral 預測跌幅 TOP N** 避險/破底防禦榜 |
 | `/api/v1/predictions/timesfm/top-bullish` | `GET` | 查詢 **Google TimesFM 預測漲幅 TOP N** 看漲榜與盈虧比 |
@@ -578,7 +578,7 @@ stock-underdog-ml/
 ├── strategies/                 # 插件式量化策略註冊中心
 │   ├── base.py                 # BaseStrategy 抽象基底類別
 │   ├── registry.py             # 策略自動發現與註冊中心
-│   ├── xuantie.py              # 玄鐵重劍均線趨勢回調策略
+│   ├── ma_pullback.py          # 季線支撐均線趨勢回調策略
 │   ├── timestral.py            # Mistral Timestral 209M 5 日時序預測策略
 │   ├── timesfm.py              # Google TimesFM 時序大模型預測策略 (P10/50/90 盈虧比)
 │   ├── sector_rotation.py      # 7 大板塊資金輪動策略

@@ -20,7 +20,7 @@ logger = logging.getLogger("stock_app.pipeline")
 
 
 # Import optional foundation-model strategy modules to trigger registration
-import strategies.xuantie
+import strategies.ma_pullback
 import strategies.sector_rotation
 import strategies.institutional
 try:
@@ -170,8 +170,8 @@ class PipelineOrchestrator:
         for strat in self.strategies:
             strat_key = strat.name.lower()
             # Map canonical keys
-            if "玄鐵" in strat.name or strat.name == "xuantie":
-                strat_key = "xuantie"
+            if "季線支撐" in strat.name or strat.name == "ma_pullback":
+                strat_key = "ma_pullback"
             elif "板塊" in strat.name or strat.name == "sector_rotation":
                 strat_key = "sector_rotation"
             elif "籌碼" in strat.name or strat.name == "institutional":
@@ -257,7 +257,7 @@ class PipelineOrchestrator:
                 inst_summaries[r.ticker] = r.metadata
 
         report_dict = {
-            "xuantie_results": report.xuantie_results,
+            "ma_pullback_results": report.ma_pullback_results,
             "overlap_results": report.overlap_results,
             "overlap_candidates": getattr(report, "overlap_candidates", []),
             "ranked_stocks": getattr(report, "ranked_stocks", []),

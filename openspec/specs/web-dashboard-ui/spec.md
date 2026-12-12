@@ -28,7 +28,7 @@
 - **THEN** 系統讀取本地儲存（localStorage）之主題設定，維持先前的深色或淺色模式狀態與對應 `color-scheme`
 
 ### Requirement: Quantitative Signal Dashboard Presentation
-系統 SHALL 於「操盤看板」提供大盤宏觀狀態卡片、FedWatch/總經流動性事件網格，以及最新量化選股清單，支援多策略篩選（包括 Mistral Timestral 潛力股、雙大模型共振焦點與玄鐵均線波段）、標籤化顯示與公司簡介抽屜展開。
+系統 SHALL 於「操盤看板」提供大盤宏觀狀態卡片、FedWatch/總經流動性事件網格，以及最新量化選股清單，支援多策略篩選（包括 Mistral Timestral 潛力股、雙大模型共振焦點與季線支撐均線波段）、標籤化顯示與公司簡介抽屜展開。
 
 #### Scenario: Filtering signal candidate stocks
 - **WHEN** 使用者於操盤看板點擊「雙大模型共振焦點」或「Timestral 潛力精選」等篩選標籤

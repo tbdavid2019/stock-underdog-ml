@@ -35,25 +35,29 @@
 - **WHEN** 對動態因子策略與時序基礎模型執行同台比較
 - **THEN** 報告並列各策略之共同區間與各自覆蓋率 `signal_coverage_ratio`，並將基礎模型受預訓練污染區段與純淨區段分開呈列，禁止污染段計入純淨 OOS 勝者排名
 
-### Requirement: Orthogonal Anti-Cheating Guards, Purged Embargoed Walk-Forward and Multiple Testing
-系統 MUST 以四個獨立正交布林旗標稽核每次回測：`no_pretraining_contamination`、`no_oos_parameter_selection`、`no_survivorship_bias`、`no_lookahead_verified`。時序基礎模型必須凍結模型版本、權重識別與 `model_weight_cutoff_date`，測試訊號日 `<= cutoff` 或截止日未知之區段於 `backtest_run_segments` 標記 `pretraining_contaminated: true`。
-
-系統 SHALL 支援 Purged + Embargoed Walk-Forward：IS 與 OOS 間插入 `purge_sessions >= max(horizon, max_holding_days)`，每個 OOS fold 後插入 `embargo_sessions` 並自下一 fold 之 IS 訓練期明確排除該重疊索引；OOS fold 硬性下限為 `>= 30` sessions（預設 `60`），每 fold 重置本金、僅依 IS 唯一規則選參、禁止無聲拼接不連續淨值。網格掃描 MUST 持久化 `sweep_id`、`trials_tested`、明定檢定家族（同一 `sweep_id` 下全體候選組合之雙尾 HAC Alpha p-value 與單尾 Rademacher p-value 分開校正）、median/IQR 與 Bonferroni / Benjamini-Hochberg FDR 校正結果。
+### Requirement: Orthogonal Anti-Cheating Guards and Model Cutoff Segmentation
+系統 MUST 以四個正交布林旗標稽核每次回測：`no_pretraining_contamination`、`no_oos_parameter_selection`、`no_survivorship_bias`、`no_lookahead_verified`。時序基礎模型必須凍結版本、權重識別與 `model_weight_cutoff_date`，測試訊號日 `<= cutoff` 或截止日未知之區段於 `backtest_run_segments` 標記 `pretraining_contaminated: true`。
 
 #### Scenario: Foundation model spanning cutoff produces segmented contamination audit
 - **WHEN** 預訓練截止日為 `2025-06-30` 之基礎模型於 `2024-01-01` 至 `2026-06-30` 回測
 - **THEN** 系統輸出 `<= 2025-06-30`（`pretraining_contaminated: true`）與 `> 2025-06-30`（`pretraining_contaminated: false`）兩段獨立區段報告
 
+### Requirement: Purged Embargoed Walk-Forward and Multiple Testing Correction
+系統 SHALL 支援 Purged + Embargoed Walk-Forward（`purge_sessions >= max(horizon, max_holding_days)`、自下一 fold 訓練期扣除 `embargo_sessions`、OOS fold 下限 `>= 30` sessions 預設 `60`、每 fold 重置本金、僅依 IS 選參）與網格多重檢定校正（持久化 `sweep_id`、`trials_tested`、Bonferroni 與 Benjamini-Hochberg FDR）。
+
 #### Scenario: Purged and embargoed walk-forward excludes embargo indices from subsequent train fold
 - **WHEN** 以 `purge_sessions` 與 `embargo_sessions` 切分多組 Walk-Forward fold
-- **THEN** 每個 fold 皆輸出 `train`、`purged`、`test` 與 `embargo` 索引，下一 fold 之 `train` 不包含前一 fold 之 `embargo` 重疊區間，且輸出校正後多重檢定 p-value
+- **THEN** 每個 fold 皆輸出 `train`、`purged`、`test` 與 `embargo` 索引，下一 fold 之 `train` 不包含前一 fold 之 `embargo` 重疊區間，且輸出同家族校正後多重檢定 p-value
 
-### Requirement: Statistically Robust Four-Pillar Proof Metrics and Honest Capacity Sweep
-系統 SHALL 輸出符合嚴格 JSON（`allow_nan=False`，回測模式對非有限輸入 fail-closed 拒絕）之四大指標：（1）**Alpha 證明**——OLS CAPM 年化 Jensen's Alpha（明標 `252` session 慣例）、Beta、**Newey-West HAC 標準誤**（lag 設硬上限 `L < N - 2`）雙尾 `alpha_t_stat_hac`/`alpha_p_value_hac` 與 Information Ratio；（2）**Sharpe 證明**——與無風險利率（`r_p - r_f`，明標 `risk_free_basis`）口徑一致之年化 Sharpe、Sortino（MAR = `r_f`，零下行守衛）、Circular Block Bootstrap 95% CI（`block_length >= max(ceil(N^(1/3)), max_holding_days)`）與明標單尾之 `p_value_return_one_sided_rademacher`（保留 `p_value_return` 相容別名）；（3）**風控證明**——非負 MDD、Calmar（有效日 `< 252` 或 MDD 為零回傳 `null`）、交易日 `max_underwater_sessions`（含右設限標記）與年度／月度報酬矩陣；（4）**資金容量證明**——多組本金掃描輸出淨報酬、Alpha、Sharpe、MDD、`avg_cash_weight`、訂單數與名目金額雙口徑受限比例及含嘗試單之滑價統計。
+### Requirement: Statistically Robust Four-Pillar Proof Metrics
+系統 SHALL 輸出符合嚴格 JSON（`allow_nan=False`）之四大證明指標：OLS CAPM 年化 Alpha 含 Newey-West HAC（`L < N - 2`）與 IR、統一超額報酬 Sharpe/Sortino 含 Bootstrap 95% CI 與單尾 Rademacher 檢定、非負 MDD/Calmar/水下交易日，以及年度與月度報酬矩陣。
 
 #### Scenario: Autocorrelated daily returns use bounded Newey-West HAC and aligned excess Sharpe CI
 - **WHEN** 多日持有策略存在正序列相關日報酬並對比高相關基準進行 CAPM 與統計檢定
 - **THEN** 系統以 `L < N - 2` 之 Newey-West HAC 計算雙尾 `alpha_t_stat_hac`/`alpha_p_value_hac`，且 Sharpe 與 Bootstrap 95% CI 採用完全一致之無風險利率超額報酬序列
+
+### Requirement: Honest Multi-Capital Capacity Sweep
+系統 SHALL 支援對同一策略以多組初始本金執行容量壓力掃描，輸出各規模之淨報酬、Alpha、Sharpe、MDD、`avg_cash_weight`、訂單數與名目金額雙口徑受限比例及含嘗試單之滑價統計，禁止預設假設 Sharpe 單調下降。
 
 #### Scenario: Multi-capital capacity sweep reports cash idle weight and dual-basis constraints
 - **WHEN** 對同一策略以多組本金（如 `1M`, `10M`, `50M`, `100M`）執行容量掃描

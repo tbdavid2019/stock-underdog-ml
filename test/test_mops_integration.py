@@ -117,16 +117,16 @@ class TestMOPSIntegration(unittest.TestCase):
         ev = CompositeEvaluator()
         res = StrategyResult(
             ticker="2330.TW",
-            strategy_name="玄鐵重劍",
+            strategy_name="季線支撐",
             is_hit=True,
             score=80.0,
             current_price=1000.0,
-            tags=["玄鐵買點"],
+            tags=["季線支撐買點"],
         )
-        rep_base = ev.evaluate("台灣50", {"xuantie": [res]})
+        rep_base = ev.evaluate("台灣50", {"ma_pullback": [res]})
         rep_mops = ev.evaluate(
             "台灣50",
-            {"xuantie": [res]},
+            {"ma_pullback": [res]},
             mops_map={"2330.TW": {"score_delta": 10.0, "tags": ["營收YoY+31%", "擴產CapEx"]}},
         )
         base_score = rep_base.ranked_stocks[0]["composite_score"]
@@ -258,11 +258,11 @@ class TestMOPSIntegration(unittest.TestCase):
                 app.dependency_overrides.pop(get_duckdb, None)
 
         ev = CompositeEvaluator()
-        res = StrategyResult(ticker="2330.TW", strategy_name="玄鐵重劍", is_hit=True, score=80.0, current_price=1000.0)
+        res = StrategyResult(ticker="2330.TW", strategy_name="季線支撐", is_hit=True, score=80.0, current_price=1000.0)
         panic_macro = MacroState(regime_name="極度恐慌", exposure=0.0)
         rep = ev.evaluate(
             "台灣50",
-            {"xuantie": [res]},
+            {"ma_pullback": [res]},
             macro_state=panic_macro,
             mops_map={"2330.TW": {"score_delta": 10.0, "tags": ["庫藏股催化"]}},
         )

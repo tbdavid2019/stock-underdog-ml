@@ -137,7 +137,7 @@ class TestEGMSlice2Fixes(unittest.TestCase):
         mgr.client = mock_client
 
         results = {
-            "xuantie_results": pd.DataFrame(),
+            "ma_pullback_results": pd.DataFrame(),
             "timestral_results": [{"ticker": "2330.TW", "current_price": 1000.0, "predicted_price": 1020.0, "potential": 2.0}],
             "timesfm_results": [],
             "moirai_results": [],

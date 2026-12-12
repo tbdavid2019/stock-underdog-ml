@@ -2,7 +2,7 @@
 
 Zero-dependency multi-agent AI Skill installer, updater, and quantitative market intelligence CLI for **888 Stock Quant** (`https://stockdata.david888.com`).
 
-Integrates **Macro Risk Regime**, **Xuantie MA60/MA120 Pullbacks**, **Extensible Time-Series Foundation Model Pool** (**Mistral Timestral-209M**, **Google TimesFM**, **Salesforce MOIRAI-2**, plus future registered models), **Multi-Factor Screening**, **TWSE/TPEx Institutional Flows**, and **Portfolio Risk X-Ray** directly into your AI coding agent or terminal — with **zero Python dependencies**.
+Integrates **Macro Risk Regime**, **MA60/MA120 Trend Pullbacks**, **Extensible Time-Series Foundation Model Pool** (**Mistral Timestral-209M**, **Google TimesFM**, **Salesforce MOIRAI-2**, plus future registered models), **Multi-Factor Screening**, **TWSE/TPEx Institutional Flows**, and **Portfolio Risk X-Ray** directly into your AI coding agent or terminal — with **zero Python dependencies**.
 
 ## Supported AI Agents
 
@@ -65,8 +65,8 @@ npx -y 888-stock-quant@latest resonance --index TW_TOP50 --limit 10 --json
 # 3. Multi-factor quant screener
 npx -y 888-stock-quant@latest screen --direction bull --models 2 --potential 5 --limit 15 --json
 
-# 4. Xuantie MA60/MA120 trend pullback setups
-npx -y 888-stock-quant@latest xuantie --index TW_TOP50 --limit 10
+# 4. MA60/MA120 trend pullback setups
+npx -y 888-stock-quant@latest ma-pullback --index TW_TOP50 --limit 10
 
 # 5. Ticker prediction trajectory, multi-source alignment & name resolution
 npx -y 888-stock-quant@latest resolve 台積電

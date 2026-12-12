@@ -15,13 +15,13 @@ class TestCompositeEvaluator(unittest.TestCase):
         macro = MacroState(regime_name="全面多頭 (Bullish)", exposure=1.0, vix=15.0)
 
         # 構造 4 種策略輸出
-        # 1. 2330: XuanTie is_hit + Timestral is_hit + Institutional is_hit (Triple Resonance)
-        # 2. 2317: XuanTie is_hit + Timestral not hit
+        # 1. 2330: MA Pullback is_hit + Timestral is_hit + Institutional is_hit (Triple Resonance)
+        # 2. 2317: MA Pullback is_hit + Timestral not hit
         # 3. 2454: Timestral is_hit only
         strategy_outputs = {
-            "xuantie": [
-                StrategyResult(ticker="2330.TW", strategy_name="玄鐵重劍", is_hit=True, score=80.0, current_price=1000.0, metrics={"ma60": 980.0, "pe": 22.0, "pb": 5.0}, signals={"pullback_type": "MA60 (+2.0%)"}),
-                StrategyResult(ticker="2317.TW", strategy_name="玄鐵重劍", is_hit=True, score=70.0, current_price=200.0, metrics={"ma60": 195.0, "pe": 15.0, "pb": 2.0}, signals={"pullback_type": "MA60 (+2.5%)"})
+            "ma_pullback": [
+                StrategyResult(ticker="2330.TW", strategy_name="季線支撐", is_hit=True, score=80.0, current_price=1000.0, metrics={"ma60": 980.0, "pe": 22.0, "pb": 5.0}, signals={"pullback_type": "MA60 (+2.0%)"}),
+                StrategyResult(ticker="2317.TW", strategy_name="季線支撐", is_hit=True, score=70.0, current_price=200.0, metrics={"ma60": 195.0, "pe": 15.0, "pb": 2.0}, signals={"pullback_type": "MA60 (+2.5%)"})
             ],
             "timestral": [
                 StrategyResult(ticker="2330.TW", strategy_name="Timestral", is_hit=True, score=85.0, current_price=1000.0, predicted_price=1050.0, potential=5.0),
@@ -60,8 +60,8 @@ class TestCompositeEvaluator(unittest.TestCase):
         macro_panic = MacroState(regime_name="防禦謹慎 (Defensive)", exposure=0.5, vix=26.0)
 
         strategy_outputs = {
-            "xuantie": [
-                StrategyResult(ticker="2330.TW", strategy_name="玄鐵重劍", is_hit=True, score=80.0, current_price=1000.0, metrics={"ma60": 980.0})
+            "ma_pullback": [
+                StrategyResult(ticker="2330.TW", strategy_name="季線支撐", is_hit=True, score=80.0, current_price=1000.0, metrics={"ma60": 980.0})
             ]
         }
         report = evaluator.evaluate("台灣50", strategy_outputs, {}, macro_state=macro_panic)
@@ -78,8 +78,8 @@ class TestCompositeEvaluator(unittest.TestCase):
         macro = MacroState(regime_name="全面多頭 (Bullish)", exposure=1.0, vix=14.5)
 
         strategy_outputs = {
-            "xuantie": [
-                StrategyResult(ticker="2330.TW", strategy_name="玄鐵重劍", is_hit=True, score=85.0, current_price=1000.0, metrics={"ma60": 980.0, "pe": 20.0, "pb": 4.5}, signals={"pullback_type": "MA60 (+2.0%)"})
+            "ma_pullback": [
+                StrategyResult(ticker="2330.TW", strategy_name="季線支撐", is_hit=True, score=85.0, current_price=1000.0, metrics={"ma60": 980.0, "pe": 20.0, "pb": 4.5}, signals={"pullback_type": "MA60 (+2.0%)"})
             ],
             "timesfm": [
                 StrategyResult(ticker="2330.TW", strategy_name="TimesFM", is_hit=True, score=92.0, current_price=1000.0, predicted_price=1060.0, potential=6.0, signals={"risk_reward_ratio": 2.5, "horizon_predicted_price": 1060.0}, metrics={"pe": 20.0, "pb": 4.5}),
@@ -118,11 +118,11 @@ class TestCompositeEvaluator(unittest.TestCase):
         macro = MacroState(regime_name="全面多頭 (Bullish)", exposure=1.0, vix=15.0)
 
         strategy_outputs = {
-            "xuantie": [
-                # 5880: 玄鐵買點
-                StrategyResult(ticker="5880.TW", strategy_name="玄鐵重劍", is_hit=True, score=80.0, current_price=26.0, metrics={"ma60": 25.0}, signals={"pullback_type": "MA60 (+4.0%)"}),
-                # 2891: 玄鐵買點，但雙 ML 看跌
-                StrategyResult(ticker="2891.TW", strategy_name="玄鐵重劍", is_hit=True, score=70.0, current_price=35.0, metrics={"ma60": 34.0}, signals={"pullback_type": "MA60 (+2.9%)"}),
+            "ma_pullback": [
+                # 5880: 季線支撐買點
+                StrategyResult(ticker="5880.TW", strategy_name="季線支撐", is_hit=True, score=80.0, current_price=26.0, metrics={"ma60": 25.0}, signals={"pullback_type": "MA60 (+4.0%)"}),
+                # 2891: 季線支撐買點，但雙 ML 看跌
+                StrategyResult(ticker="2891.TW", strategy_name="季線支撐", is_hit=True, score=70.0, current_price=35.0, metrics={"ma60": 34.0}, signals={"pullback_type": "MA60 (+2.9%)"}),
             ],
             "timestral": [
                 # 5880: Timestral 看漲 +4.1%
@@ -151,7 +151,7 @@ class TestCompositeEvaluator(unittest.TestCase):
                 StrategyResult(ticker="1303.TW", strategy_name="三大法人籌碼", is_hit=True, score=70.0, current_price=50.0, metadata={"trust_streak": 3, "is_sync_buy": True}),
                 # 8046: 投信買超
                 StrategyResult(ticker="8046.TW", strategy_name="三大法人籌碼", is_hit=True, score=70.0, current_price=200.0, metadata={"trust_streak": 2, "is_sync_buy": False, "trust_net_5d": 500}),
-                # 2891: 投信買超 (2 hits: xuantie + institutional)
+                # 2891: 投信買超 (2 hits: ma_pullback + institutional)
                 StrategyResult(ticker="2891.TW", strategy_name="三大法人籌碼", is_hit=True, score=70.0, current_price=35.0, metadata={"trust_streak": 3, "is_sync_buy": True}),
             ],
             "sector_rotation": [
@@ -181,20 +181,20 @@ class TestCompositeEvaluator(unittest.TestCase):
 
     def test_triple_resonance_strict_combinations(self):
         """
-        驗證三重共振必須具備技術面 (玄鐵) 或籌碼面 (法人) 的實質支撐：
+        驗證三重共振必須具備技術面 (季線支撐) 或籌碼面 (法人) 的實質支撐：
         - 僅有 板塊 + 雙時序大模型 (sector + timestral + timesfm) 不得判定為 🏆三重共振。
-        - 具備 玄鐵 + 法人 + Timestral 應判定為 🏆三重共振。
-        - 具備 板塊 + 玄鐵 + Timestral 應判定為 🏆三重共振。
+        - 具備 季線支撐 + 法人 + Timestral 應判定為 🏆三重共振。
+        - 具備 板塊 + 季線支撐 + Timestral 應判定為 🏆三重共振。
         """
         evaluator = CompositeEvaluator()
         macro = MacroState(regime_name="全面多頭 (Bullish)", exposure=1.0, vix=15.0)
 
         strategy_outputs = {
-            "xuantie": [
-                # 2330: XuanTie hit
-                StrategyResult(ticker="2330.TW", strategy_name="玄鐵重劍", is_hit=True, score=80.0, current_price=1000.0, metrics={"ma60": 980.0}),
-                # 2454: XuanTie hit
-                StrategyResult(ticker="2454.TW", strategy_name="玄鐵重劍", is_hit=True, score=80.0, current_price=1200.0, metrics={"ma60": 1180.0}),
+            "ma_pullback": [
+                # 2330: MA Pullback hit
+                StrategyResult(ticker="2330.TW", strategy_name="季線支撐", is_hit=True, score=80.0, current_price=1000.0, metrics={"ma60": 980.0}),
+                # 2454: MA Pullback hit
+                StrategyResult(ticker="2454.TW", strategy_name="季線支撐", is_hit=True, score=80.0, current_price=1200.0, metrics={"ma60": 1180.0}),
             ],
             "timestral": [
                 # 2330: Timestral hit
@@ -215,7 +215,7 @@ class TestCompositeEvaluator(unittest.TestCase):
             "sector_rotation": [
                 # 2454: Sector hit
                 StrategyResult(ticker="2454.TW", strategy_name="板塊輪動", is_hit=True, score=75.0, current_price=1200.0, metadata={"is_top_sector": True, "sector": "半導體"}),
-                # 3008: Sector hit (3008 only has Sector + Timestral + TimesFM, NO xuantie or inst!)
+                # 3008: Sector hit (3008 only has Sector + Timestral + TimesFM, NO ma_pullback or inst!)
                 StrategyResult(ticker="3008.TW", strategy_name="板塊輪動", is_hit=True, score=75.0, current_price=2500.0, metadata={"is_top_sector": True, "sector": "光電"}),
             ]
         }
@@ -226,11 +226,11 @@ class TestCompositeEvaluator(unittest.TestCase):
         cand_2454 = next((c for c in report.overlap_candidates if c["ticker"] == "2454.TW"), None)
         cand_3008 = next((c for c in report.overlap_candidates if c["ticker"] == "3008.TW"), None)
 
-        # 2330 (XuanTie + Inst + Timestral) -> Timestral
+        # 2330 (MA Pullback + Inst + Timestral) -> Timestral
         self.assertIsNotNone(cand_2330)
         self.assertEqual(cand_2330["resonance_tier"], "Timestral")
 
-        # 2454 (Sector + XuanTie + Timestral) -> Timestral
+        # 2454 (Sector + MA Pullback + Timestral) -> Timestral
         self.assertIsNotNone(cand_2454)
         self.assertEqual(cand_2454["resonance_tier"], "Timestral")
 
@@ -242,12 +242,12 @@ class TestCompositeEvaluator(unittest.TestCase):
         """驗證 Google TimesFM 與 Mistral Timestral 雙大模型共振與合成目標價"""
         evaluator = CompositeEvaluator()
 
-        # 標的 A: 雙大模型看多 + 玄鐵 + 法人 -> 四重大模型共振
+        # 標的 A: 雙大模型看多 + 季線支撐 + 法人 -> 四重大模型共振
         # 標的 B: TimesFM 看多，但 Timestral 深度看跌 (-6.0%) -> 應被判定防守並排除共振
         # 標的 C: 僅 Timestral 有預測 (TimesFM 缺失) -> 防禦性單模型目標價降級
         strategy_outputs = {
-            "xuantie": [
-                StrategyResult(ticker="2330.TW", strategy_name="玄鐵重劍", is_hit=True, score=85.0, current_price=1000.0, metrics={"ma60": 980.0}),
+            "ma_pullback": [
+                StrategyResult(ticker="2330.TW", strategy_name="季線支撐", is_hit=True, score=85.0, current_price=1000.0, metrics={"ma60": 980.0}),
             ],
             "timesfm": [
                 StrategyResult(ticker="2330.TW", strategy_name="TimesFM", is_hit=True, score=90.0, current_price=1000.0, predicted_price=1060.0, potential=6.0, signals={"risk_reward_ratio": 2.5}),

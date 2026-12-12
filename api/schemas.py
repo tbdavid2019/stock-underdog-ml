@@ -9,7 +9,7 @@ from core.version import APP_VERSION
 
 class StockPredictionItem(BaseModel):
     index_name: Optional[str] = Field(None, description="指數名稱 (台灣50, 台灣中型100, S&P500 等)")
-    model_name: Optional[str] = Field(None, description="模型/策略名稱 (玄鐵重劍, Timestral, TimesFM, MOIRAI-2, 多維共振)")
+    model_name: Optional[str] = Field(None, description="模型/策略名稱 (季線支撐, Timestral, TimesFM, MOIRAI-2, 多維共振)")
     strategy_type: Optional[str] = Field(None, description="策略類別")
     ticker: str = Field(..., description="股票代號 (如 2330.TW, AAPL)")
     name: Optional[str] = Field(None, description="公司/股票名稱 (如 台積電, 智邦)")

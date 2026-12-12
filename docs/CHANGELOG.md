@@ -6,6 +6,26 @@
 
 ---
 
+## 2026-12-12 (v2.7.4 — 確立機構級量化基金平台憲章與均線策略專業正名)
+
+### 變更項目
+- **重寫專案開發憲章 (`AGENTS.md`)**：
+  - 明確訂定本專案為「機構級多策略／多因子量化對沖基金與多因子 ETF 系統」，補齊嚴格 PIT 雙軌倉儲、多 Alpha 袖套與 Regime Meta-Allocator、防作弊統計證明（Newey-West HAC Alpha、Bootstrap CI、Purged + Embargoed Walk-Forward、FDR 校正）、同源調倉閉環與專業金融命名鐵律。
+- **徹底移除舊有非專業策略命名並統一正名為 `ma_pullback`（「季線支撐」）**：
+  - 將策略模組由 `strategies/xuantie.py` 重構為 `strategies/ma_pullback.py`（`MAPullbackStrategy`，註冊鍵 `"ma_pullback"`，策略名稱 `"季線支撐"`，標籤 `"季線支撐買點"`）。
+  - 同步更新 `core/config.py`（`ENABLED_STRATEGIES` 與 `STRATEGY_WEIGHTS`）、`pipeline/orchestrator.py`、`evaluators/composite_evaluator.py`（`ma_pullback_results`）、`evaluators/formatter.py`、`evaluators/ai_narrative.py`、`database.py`、`data/duckdb_manager.py`（`get_ma_pullback_candidates`，保留 `pullback_type IS NOT NULL` 以向下相容舊版 DuckDB 歷史列）、`data/clef_client.py`、`supabase_schema.sql`。
+  - 全面更新對外介面、Agent 工具與文件：REST 端點改為 `GET /api/v1/predictions/ma-pullback`，MCP / WebMCP 工具改為 `get_ma_pullback_stocks`，`packages/888-stock-quant` CLI 子指令改為 `ma-pullback`，同步更新前端 (`api/static/js/app.js`, `api-client.js`, `tab_agent_hub.html`)、`README.md`、`llms.txt`、`skills/stock-quant/SKILL.md` 及 `openspec/specs/`。
+
+- **修正與驗證修補 (`api/routes/predictions.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
+  - 修正 `/api/v1/predictions/history/{ticker}` 在 `ForecastStore` 被測試替身（非 `type` 實例，如 `MagicMock`）或非類別工廠函式覆寫時，`isinstance(store, ForecastStore)` 引發 `TypeError` 並靜默退回空列表的缺陷。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並將 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格文字精簡拆分，消除全數 OpenSpec 驗證警告。
+
+### 重要限制揭露
+- 由於 REST 路由、內部報告鍵名與 MCP 工具名稱已由舊代號全面切換為 `/api/v1/predictions/ma-pullback`、`ma_pullback_results` 與 `get_ma_pullback_stocks`（`888-stock-quant` CLI 子指令切換為 `ma-pullback`），舊外部呼叫方若仍使用舊路徑、舊報告字典鍵名或舊工具名稱將無法匹配，需同步升級至最新端點與命名。
+- 歷史已歸檔文件（`openspec/changes/archive/`、過往版本 `CHANGELOG.md` 紀錄）與本地執行日誌（`logs/`）保留歷史原貌未覆寫。
+
+---
+
 ## 2026-12-10 (v2.7.3 — 協變量資料庫跨容器鎖重試與批次組裝效能修復)
 
 ### 修正項目
@@ -31,6 +51,10 @@
   - `FundamentalProvider.get_fundamentals_batch()` 改將所有 DuckDB L2 讀取與 `save_company_fundamentals_batch()` 批次寫入集中回呼叫主執行緒，工作執行緒不再於同進程內混開唯讀／讀寫連線；同時加入總批次超時護欄（`batch_timeout=120.0s`）與無阻塞 executor 關閉機制，防止 Yahoo Finance 限流／卡死連線拖垮整個早盤排程。
   - `DuckDBManager._init_schema()` 先執行唯讀快速結構檢查，既有資料庫於啟動時無需再搶寫入鎖或開 `read_only=False`；`duckdb_write_lock` 預設逾時由 `15.0s` 放寬至 `60.0s`，跨容器鎖衝突重試上調至 `max_retries=8`（單步退避上限 3 秒），降低 `cron` 與 API 並存時發生 `DuckDBBusyError` 的機率。
 
+- **修正與驗證修補 (`api/routes/predictions.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
+  - 修正 `/api/v1/predictions/history/{ticker}` 在 `ForecastStore` 被測試替身（非 `type` 實例，如 `MagicMock`）或非類別工廠函式覆寫時，`isinstance(store, ForecastStore)` 引發 `TypeError` 並靜默退回空列表的缺陷。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並將 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格文字精簡拆分，消除全數 OpenSpec 驗證警告。
+
 ### 重要限制揭露
 - 若透過上游反向代理（如 Nginx／Cloudflare）運作且須阻擋特定高頻無頭爬蟲（例如 `meta-webindexer`），仍需搭配邊緣 WAF 或 Nginx 規則攔截，程式層僅負責降低既有公開端點與 Sitemap 暴露之資源消耗。
 
@@ -52,6 +76,10 @@
   - 支援將回測參數凍結綁定至獨立模擬帳戶（`account_id`），每次讀取／調倉前驗算 `config_sha256` 防竄改，透過先落盤意圖快照（`paper_rebalance_intents`）與持久化風控狀態達成崩潰恢復冪等調倉。
   - 新增嚴格唯讀 REST 查詢端點（`/api/v1/paper/accounts/{account_id}/summary|trades|equity-curve` 與分頁 `/api/v1/backtest/runs`、`runs/{run_id}`），強制 `read_only=True` 與 `429 → 422 → 401 → 404 → 503` 狀態碼順序。
   - 主站新增唯讀「回測證明 & 模擬盤」分頁，呈現四大證明 KPI 卡、4 顆正交防作弊燈號、Chart.js 淨值 vs 大盤基準曲線、容量掃描表、多策略同台 PK 表與模擬帳戶持倉／交易分頁表。
+
+- **修正與驗證修補 (`api/routes/predictions.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
+  - 修正 `/api/v1/predictions/history/{ticker}` 在 `ForecastStore` 被測試替身（非 `type` 實例，如 `MagicMock`）或非類別工廠函式覆寫時，`isinstance(store, ForecastStore)` 引發 `TypeError` 並靜默退回空列表的缺陷。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並將 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格文字精簡拆分，消除全數 OpenSpec 驗證警告。
 
 ### 重要限制揭露
 - 本階段不連接任何真實券商實盤下單 API，模擬盤與回測皆於本機處理且強制標示 `simulated: true`。

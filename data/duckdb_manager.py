@@ -957,20 +957,20 @@ class DuckDBManager:
         candidates_map = results.get("candidates_map", {})
         inst_summaries = results.get("institutional_summaries", {})
 
-        # 1. 玄鐵策略結果
-        xuantie_df = results.get("xuantie_results", pd.DataFrame())
-        if isinstance(xuantie_df, pd.DataFrame) and not xuantie_df.empty:
-            for idx, row in xuantie_df.iterrows():
+        # 1. 季線支撐策略結果
+        ma_pullback_df = results.get("ma_pullback_results", pd.DataFrame())
+        if isinstance(ma_pullback_df, pd.DataFrame) and not ma_pullback_df.empty:
+            for idx, row in ma_pullback_df.iterrows():
                 t = row["ticker"]
                 cand = candidates_map.get(t, {})
                 inst = inst_summaries.get(t, {})
                 cand_tags = cand.get("tags")
-                tags_str = " | ".join(cand_tags) if cand_tags else "玄鐵買點"
+                tags_str = " | ".join(cand_tags) if cand_tags else "季線支撐買點"
 
                 all_data.append({
                     "index_name": index_name,
-                    "model_name": "玄鐵重劍",
-                    "strategy_type": "玄鐵重劍",
+                    "model_name": "季線支撐",
+                    "strategy_type": "季線支撐",
                     "ticker": t,
                     "current_price": float(row["current_price"]),
                     "predicted_price": None,
@@ -1843,16 +1843,16 @@ class DuckDBManager:
         df = self.query(sql, full_params)
         return self._clean_df_records(df)
 
-    def get_xuantie_candidates(
+    def get_ma_pullback_candidates(
         self, 
         index_name: Optional[str] = None, 
         pullback_type: Optional[str] = None, 
         limit: int = 50
     ) -> List[Dict[str, Any]]:
-        """取得玄鐵重劍技術買點 (MA60/120 回調) 股票"""
+        """取得季線支撐技術買點 (MA60/120 回調) 股票"""
         parsed_indices = self._parse_index_names(index_name)
         where_clauses = [
-            "(model_name = '玄鐵重劍' OR strategy_type = '玄鐵重劍' OR pullback_type IS NOT NULL)",
+            "(model_name = '季線支撐' OR strategy_type = '季線支撐' OR pullback_type IS NOT NULL)",
             "index_name NOT LIKE '%TEST%'",
             "index_name NOT LIKE '%DEBUG%'",
             "index_name NOT LIKE '%SERVICE_KEY%'"
@@ -2029,7 +2029,7 @@ class DuckDBManager:
     def get_latest_candidate_snapshot(self, ticker: str) -> Optional[Dict[str, Any]]:
         """
         取得特定股票最新批次之完整策略合併快照。
-        將同批次中的玄鐵、TimesFM、Timestral、MOIRAI-2、多維共振與法人籌碼資料合併為單一完整候選字典。
+        將同批次中的季線支撐、TimesFM、Timestral、MOIRAI-2、多維共振與法人籌碼資料合併為單一完整候選字典。
         """
         import re
         ts_sql = """

@@ -174,7 +174,7 @@ def get_report_model_sections(results: dict) -> List[Tuple[str, list]]:
     for k, v in results.items():
         if k.endswith("_results") and isinstance(v, list) and v:
             key_name = k[:-8]
-            if key_name in ("xuantie", "overlap", "sector_rotation", "institutional"):
+            if key_name in ("ma_pullback", "overlap", "sector_rotation", "institutional"):
                 continue
             if key_name.lower() not in seen:
                 name_disp = "TimesFM" if key_name == "timesfm" else ("Timestral" if key_name == "timestral" else ("MOIRAI-2" if key_name == "moirai" else key_name.capitalize()))
@@ -230,9 +230,9 @@ def _format_telegram_candidate_card(
     pb_type = cand.get("pullback_type")
     tags = cand.get("tags") or []
     if pb_type:
-        clean_pb = str(pb_type).replace("玄鐵買點", "季線支撐").replace("玄鐵", "季線支撐").strip()
+        clean_pb = str(pb_type).replace("季線支撐買點", "季線支撐").strip()
         highlights.append(html.escape(clean_pb))
-    elif any("玄鐵" in t or "季線" in t for t in tags):
+    elif any("季線" in t for t in tags):
         highlights.append("季線支撐")
 
     # Institutional flows
@@ -497,7 +497,7 @@ def format_discord_message(
 ) -> str:
     """格式化量化結果為 Discord Markdown 訊息"""
     lookup = name_map or {}
-    xuantie_df = results.get("xuantie_results", pd.DataFrame())
+    ma_pullback_df = results.get("ma_pullback_results", pd.DataFrame())
     overlap_df = results.get("overlap_results", pd.DataFrame())
     macro = macro_state or results.get("macro_state")
     summary_text = ai_summary or results.get("ai_summary", "")
@@ -534,9 +534,9 @@ def format_discord_message(
 
     # 波段操作 (季線支撐)
     msg += "**【波段操作 (季線支撐)】**\n"
-    if isinstance(xuantie_df, pd.DataFrame) and not xuantie_df.empty:
-        msg += f"符合買點: **{len(xuantie_df)}** 支 (顯示前5名)\n"
-        for idx, row in xuantie_df.head(5).iterrows():
+    if isinstance(ma_pullback_df, pd.DataFrame) and not ma_pullback_df.empty:
+        msg += f"符合買點: **{len(ma_pullback_df)}** 支 (顯示前5名)\n"
+        for idx, row in ma_pullback_df.head(5).iterrows():
             ticker_label = format_ticker_label(row['ticker'], lookup)
             price_str = f"{row['current_price']:,.2f}"
             pe_val = row.get('pe')
@@ -585,7 +585,7 @@ def format_email_message(
 ) -> str:
     """格式化量化結果為 Email 純文字格式 (包含完整個股查圖連結)"""
     lookup = name_map or {}
-    xuantie_df = results.get("xuantie_results", pd.DataFrame())
+    ma_pullback_df = results.get("ma_pullback_results", pd.DataFrame())
     overlap_df = results.get("overlap_results", pd.DataFrame())
     macro = macro_state or results.get("macro_state")
     summary_text = ai_summary or results.get("ai_summary", "")
@@ -651,9 +651,9 @@ def format_email_message(
         msg += "(本期無符合多因子正向條件之標的)\n\n"
 
     # 波段操作 (季線支撐)
-    msg += f"波段操作 (季線支撐) - 符合條件: {len(xuantie_df)} 支 (顯示前10名)\n\n"
-    if isinstance(xuantie_df, pd.DataFrame) and not xuantie_df.empty:
-        for idx, row in xuantie_df.head(10).iterrows():
+    msg += f"波段操作 (季線支撐) - 符合條件: {len(ma_pullback_df)} 支 (顯示前10名)\n\n"
+    if isinstance(ma_pullback_df, pd.DataFrame) and not ma_pullback_df.empty:
+        for idx, row in ma_pullback_df.head(10).iterrows():
             r_ticker = str(row['ticker']).strip()
             stock_url = f"{base_url}/?tab=history&ticker={quote(r_ticker)}"
             ticker_label = format_ticker_label(r_ticker, lookup)
@@ -698,7 +698,7 @@ def format_email_html(
 ) -> str:
     """產出結構優雅、相容各大郵件客戶端（Gmail, Apple Mail, Outlook）的響應式 HTML 郵件"""
     lookup = name_map or {}
-    xuantie_df = results.get("xuantie_results", pd.DataFrame())
+    ma_pullback_df = results.get("ma_pullback_results", pd.DataFrame())
     overlap_df = results.get("overlap_results", pd.DataFrame())
     macro = macro_state or results.get("macro_state")
     summary_text = ai_summary or results.get("ai_summary", "")
@@ -944,10 +944,10 @@ def format_email_html(
         """
 
     # 波段操作 (季線支撐) Top 5
-    xuantie_html = ""
-    if isinstance(xuantie_df, pd.DataFrame) and not xuantie_df.empty:
+    ma_pullback_html = ""
+    if isinstance(ma_pullback_df, pd.DataFrame) and not ma_pullback_df.empty:
         x_rows = ""
-        for idx, row in xuantie_df.head(5).iterrows():
+        for idx, row in ma_pullback_df.head(5).iterrows():
             tk = str(row['ticker']).strip()
             url = f"{base_url}/?tab=history&ticker={quote(tk)}"
             tk_name = lookup.get(tk, "")
@@ -965,7 +965,7 @@ def format_email_html(
                 </div>
             </div>
             """
-        xuantie_html = f"""
+        ma_pullback_html = f"""
         <div style="background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px; padding: 12px 16px; margin-bottom: 12px;">
             <div style="font-size: 13px; font-weight: 800; color: #0F172A; margin-bottom: 6px;">
                 波段操作 (季線支撐買點 TOP 5)
@@ -975,8 +975,8 @@ def format_email_html(
         """
 
     bullish_combined_html = "".join(bullish_htmls)
-    if xuantie_html:
-        bullish_combined_html += xuantie_html
+    if ma_pullback_html:
+        bullish_combined_html += ma_pullback_html
 
     full_html = f"""<!DOCTYPE html>
 <html>
@@ -1083,7 +1083,7 @@ def print_evaluation_report(report: EvaluationReport, log=None):
     """輸出美化之終端機與日誌量化報告"""
     logger = log or default_logger
     index_name = report.index_name
-    xuantie_df = report.xuantie_results
+    ma_pullback_df = report.ma_pullback_results
     overlap_df = report.overlap_results
     macro = report.macro_state
 
@@ -1162,12 +1162,12 @@ def print_evaluation_report(report: EvaluationReport, log=None):
 
     # ====== 軌道 1: 季線支撐 ======
     logger.info("【波段操作】季線支撐策略 (持有 2-4 週) - 技術面買點")
-    logger.info(f"   符合條件: {len(xuantie_df)} 支\n")
+    logger.info(f"   符合條件: {len(ma_pullback_df)} 支\n")
 
-    if not xuantie_df.empty:
+    if not ma_pullback_df.empty:
         logger.info(f"   {'排名':<4} {'代碼':<10} {'價格':>8} {'MA60':>8} {'回調類型':<18} {'PE':>6} {'PB':>6}")
         logger.info(f"   {'-'*4} {'-'*10} {'-'*8} {'-'*8} {'-'*18} {'-'*6} {'-'*6}")
-        for idx, row in xuantie_df.head(10).iterrows():
+        for idx, row in ma_pullback_df.head(10).iterrows():
             logger.info(
                 f"   {idx+1:<4} {row['ticker']:<10} "
                 f"{row['current_price']:>8.2f} "

@@ -25,7 +25,7 @@ class TestPipelineOrchestrator(unittest.TestCase):
         build.return_value = {"AAPL": SimpleNamespace(dates=list(idx.date), past_covariates=np.ones((2, 3)),
             status="full_features", metadata={"snapshot_id": "snap", "profile_id": "US-v1"})}
         db = MagicMock(enabled=True, db_path="/tmp/test-forecast.duckdb")
-        orchestrator = PipelineOrchestrator(enabled_strategies=["xuantie"], db_manager=db, duckdb_manager=db)
+        orchestrator = PipelineOrchestrator(enabled_strategies=["ma_pullback"], db_manager=db, duckdb_manager=db)
         strategy = MagicMock(name="strategy")
         strategy.name, strategy.category = "MOIRAI-2", "ml"
         strategy.evaluate_batch.return_value = []
@@ -58,7 +58,7 @@ class TestPipelineOrchestrator(unittest.TestCase):
         mock_db.enabled = False
 
         orchestrator = PipelineOrchestrator(
-            enabled_strategies=["xuantie"],
+            enabled_strategies=["ma_pullback"],
             db_manager=mock_db
         )
 
@@ -72,7 +72,7 @@ class TestPipelineOrchestrator(unittest.TestCase):
             )
 
             self.assertEqual(report.index_name, "台灣50")
-            self.assertIn("xuantie", report.strategy_results)
+            self.assertIn("ma_pullback", report.strategy_results)
             mock_notify.assert_called_once()
 
     @patch("pipeline.orchestrator.StockFetcher.get_stock_data_batch", return_value={})
@@ -91,7 +91,7 @@ class TestPipelineOrchestrator(unittest.TestCase):
         idx = pd.date_range("2026-01-05", periods=3, freq="B")
         fetch.return_value = {"6770.T": pd.DataFrame({"Close": [1800., 1850., 1856.5]}, index=idx)}
         db = MagicMock(enabled=True, db_path="/tmp/test-forecast.duckdb")
-        orchestrator = PipelineOrchestrator(enabled_strategies=["xuantie"], db_manager=db, duckdb_manager=db)
+        orchestrator = PipelineOrchestrator(enabled_strategies=["ma_pullback"], db_manager=db, duckdb_manager=db)
         strategy = MagicMock(name="strategy")
         strategy.name, strategy.category = "MOIRAI-2", "ml"
         strategy.evaluate_batch.return_value = []

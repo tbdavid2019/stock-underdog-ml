@@ -22,7 +22,7 @@ from data.macro import MacroRegimeAnalyzer
 # Initialize FastMCP Server with name and instructions
 mcp = FastMCP(
     "stock-quant-engine",
-    instructions="888 Stock Quant - 專業級深度學習與多維量化決策平台 (宏觀風控、玄鐵均線、Mistral Timestral-209M、Google TimesFM、Salesforce MOIRAI-2 時序大模型、三大法人籌碼、多維量化篩選、產業鏈圖譜、Polymarket 預測市場)"
+    instructions="888 Stock Quant - 專業級深度學習與多維量化決策平台 (宏觀風控、季線支撐均線、Mistral Timestral-209M、Google TimesFM、Salesforce MOIRAI-2 時序大模型、三大法人籌碼、多維量化篩選、產業鏈圖譜、Polymarket 預測市場)"
 )
 
 # Global DuckDB Manager & Rate Limiting state
@@ -60,7 +60,7 @@ def get_market_macro_regime(
 
 @mcp.tool(
     name="get_triple_resonance_stocks",
-    description="查詢多策略綜合優選與動態時序大模型交集（已啟用之時序基礎模型共識 ∩ 技術面玄鐵回調 ∩ 投信/外資主力連續買超鎖碼）之標的。目標價由啟用模型池動態加權合成。"
+    description="查詢多策略綜合優選與動態時序大模型交集（已啟用之時序基礎模型共識 ∩ 技術面季線支撐回調 ∩ 投信/外資主力連續買超鎖碼）之標的。目標價由啟用模型池動態加權合成。"
 )
 def get_triple_resonance_stocks(
     index_name: Optional[str] = None,
@@ -82,23 +82,23 @@ def get_triple_resonance_stocks(
 
 
 @mcp.tool(
-    name="get_xuantie_pullback_stocks",
-    description="查詢「玄鐵重劍」技術面均線回調波段買點標的。依據『順大勢、逆小勢』原則，篩選中長期均線多頭排列且現價剛好回踩 MA60 季線或 MA120 半年線之支撐個股。"
+    name="get_ma_pullback_stocks",
+    description="查詢「季線支撐」技術面均線回調波段買點標的。依據『順大勢、逆小勢』原則，篩選中長期均線多頭排列且現價剛好回踩 MA60 季線或 MA120 半年線之支撐個股。"
 )
-def get_xuantie_pullback_stocks(
+def get_ma_pullback_stocks(
     index_name: Optional[str] = None,
     pullback_type: Optional[str] = None,
     limit: int = 20
 ) -> Dict[str, Any]:
     """
-    Query XuanTie trend pullback technical buy points (MA60/120 support).
+    Query MA60/MA120 trend pullback technical buy points.
 
     Args:
         index_name: 指數名稱篩選 (如 '台灣50', '台灣中型100', 'SP500')
         pullback_type: 均線回調類型篩選 (如 'MA60', 'MA120', 或 None)
         limit: 回傳數量上限 (預設: 20)
     """
-    records = db.get_xuantie_candidates(index_name=index_name, pullback_type=pullback_type, limit=limit)
+    records = db.get_ma_pullback_candidates(index_name=index_name, pullback_type=pullback_type, limit=limit)
     return {
         "success": True,
         "count": len(records),

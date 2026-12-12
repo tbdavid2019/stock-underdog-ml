@@ -613,7 +613,7 @@ export const app = createApp({
                     description: 'Salesforce MOIRAI-2 預測隔日漲幅排行。'
                 },
                 {
-                    id: 'xuantie',
+                    id: 'ma_pullback',
                     direction: 'bullish',
                     label: '季線支撐買點',
                     icon: 'show_chart',
@@ -3139,7 +3139,7 @@ export const app = createApp({
                     this.selectedStrategy = 'dual_bearish';
                 }
             } else {
-                if (!['resonance', 'tri_bullish', 'dual_bullish', 'timestral_bullish', 'timesfm_bullish', 'moirai_bullish', 'xuantie', 'latest'].includes(this.selectedStrategy)) {
+                if (!['resonance', 'tri_bullish', 'dual_bullish', 'timestral_bullish', 'timesfm_bullish', 'moirai_bullish', 'ma_pullback', 'latest'].includes(this.selectedStrategy)) {
                     this.selectedStrategy = 'resonance';
                 }
             }
@@ -3350,7 +3350,7 @@ export const app = createApp({
 
                 const strat = params.get('strategy');
                 const validStrats = [
-                    'resonance', 'tri_bullish', 'dual_bullish', 'timestral_bullish', 'timesfm_bullish', 'moirai_bullish', 'xuantie', 'latest',
+                    'resonance', 'tri_bullish', 'dual_bullish', 'timestral_bullish', 'timesfm_bullish', 'moirai_bullish', 'ma_pullback', 'latest',
                     'dual_bearish', 'timestral_bearish', 'timesfm_bearish', 'moirai_bearish', 'bullish', 'bearish'
                 ];
                 if (strat && validStrats.includes(strat)) {
@@ -3656,7 +3656,7 @@ export const app = createApp({
         formatStrategyName(str) {
             if (!str) return '-';
             let s = this.stripEmojis(str);
-            if (s.includes('玄鐵重劍') || s.includes('玄鐵買點') || s.includes('玄鐵')) {
+            if (s.includes('季線支撐買點') || s.includes('季線支撐')) {
                 return '季線支撐';
             }
             if (s.includes('四重共振') || s.includes('三重共振') || s.includes('多維共振') || s.includes('雙重共振') || s.includes('多模型共振')) {
@@ -3690,8 +3690,8 @@ export const app = createApp({
                 else if (cleanLabel.startsWith('AI中立')) cleanLabel = cleanLabel.replace(/^AI中立/, '中立觀望');
                 cleanLabel = cleanLabel.replace(/^AI\s*/, '').trim();
 
-                if (cleanLabel.includes('玄鐵重劍') || cleanLabel.includes('玄鐵買點') || cleanLabel.includes('玄鐵')) {
-                    cleanLabel = cleanLabel.replace(/玄鐵重劍|玄鐵買點|玄鐵/g, '季線支撐');
+                if (cleanLabel.includes('季線支撐買點')) {
+                    cleanLabel = cleanLabel.replace(/季線支撐買點/g, '季線支撐');
                 }
 
                 // 徹底排除「三模型看漲 / 雙模型共識 / 多模型共振 / 全共振」等假大空硬編碼分類
@@ -3899,8 +3899,8 @@ export const app = createApp({
                 });
 
                 await modelCtx.registerTool({
-                    name: 'get_xuantie_pullback_stocks',
-                    description: '查詢玄鐵重劍策略回調買點標的（回踩 MA60 季線或 MA120 半年線不破之波段買點）。',
+                    name: 'get_ma_pullback_stocks',
+                    description: '查詢季線支撐策略回調買點標的（回踩 MA60 季線或 MA120 半年線不破之波段買點）。',
                     inputSchema: {
                         type: 'object',
                         properties: {
@@ -3908,7 +3908,7 @@ export const app = createApp({
                             limit: { type: 'integer', description: '回傳筆數' }
                         }
                     },
-                    execute: async ({ index_name, limit }) => JSON.stringify(await ApiClient.getPredictions({ strategy: 'xuantie', indexName: index_name, limit: limit || 20 }))
+                    execute: async ({ index_name, limit }) => JSON.stringify(await ApiClient.getPredictions({ strategy: 'ma_pullback', indexName: index_name, limit: limit || 20 }))
                 });
 
                 await modelCtx.registerTool({
@@ -5523,7 +5523,7 @@ window.cleanRegimeName = globalCleanRegimeName;
 const globalFormatStrategyName = (str) => {
     if (!str) return '-';
     let s = globalStripEmojis(str);
-    if (s.includes('玄鐵重劍') || s.includes('玄鐵買點') || s.includes('玄鐵')) {
+    if (s.includes('季線支撐買點') || s.includes('季線支撐')) {
         return '季線支撐';
     }
     if (s.includes('四重共振') || s.includes('三重共振') || s.includes('多維共振') || s.includes('雙重共振') || s.includes('多模型共振')) {

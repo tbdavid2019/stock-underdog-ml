@@ -9,7 +9,7 @@ Combines multi-strategy signals, calculates composite factor scores, generates a
 The system SHALL aggregate arbitrary strategy outputs and fundamental valuation metrics using dynamic weights to calculate a normalized composite score (0-100) and rank stocks.
 
 #### Scenario: Dynamic multi-strategy overlap detection
-- **WHEN** a stock satisfies N or more enabled strategies (e.g. XuanTie + LSTM + Breakout)
+- **WHEN** a stock satisfies N or more enabled strategies (e.g. MA Pullback + LSTM + Breakout)
 - **THEN** evaluator marks stock as multi-strategy match and calculates composite priority score
 
 #### Scenario: Dynamic weight configuration
@@ -28,10 +28,10 @@ The system SHALL produce a structured evaluation report containing individual st
 - **THEN** system outputs categorized sections for each strategy's hits, combined intersection candidates, and ranked recommendations
 
 ### Requirement: Triple Resonance and Macro Adjusted Ranking
-The system SHALL aggregate Technical (XuanTie), Dual Foundation Models (Google TimesFM and Mistral Timestral), and Institutional flow signals with Macro Regime exposure multipliers to compute final composite priority scores and identify Multi-Dimensional Resonance candidates.
+The system SHALL aggregate Technical (`ma_pullback`), Dual Foundation Models (Google TimesFM and Mistral Timestral), and Institutional flow signals with Macro Regime exposure multipliers to compute final composite priority scores and identify Multi-Dimensional Resonance candidates.
 
 #### Scenario: Triple Resonance Qualification
-- **WHEN** a stock concurrently satisfies XuanTie technical pullback, positive Google TimesFM prediction, positive Mistral Timestral P50 potential, and positive institutional net accumulation
+- **WHEN** a stock concurrently satisfies `ma_pullback` technical pullback, positive Google TimesFM prediction, positive Mistral Timestral P50 potential, and positive institutional net accumulation
 - **THEN** evaluator marks the stock with highest conviction priority and appends the `🏆多維共振` badge
 
 #### Scenario: Resonance Target Price Synthesis
