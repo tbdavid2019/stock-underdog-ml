@@ -59,7 +59,7 @@ class PipelineOrchestrator:
         db_manager: Optional[SupabaseManager] = None,
         duckdb_manager: Optional[DuckDBManager] = None
     ):
-        self.enabled_strategy_names = enabled_strategies or config.pipeline.ENABLED_STRATEGIES
+        self.enabled_strategy_names = list(enabled_strategies or config.pipeline.ENABLED_STRATEGIES)
         # 自動納入 sector_rotation 與 institutional 策略若未指定
         if "sector_rotation" not in self.enabled_strategy_names:
             self.enabled_strategy_names.append("sector_rotation")

@@ -1260,8 +1260,8 @@ class DuckDBManager:
         logger.info(f"📦 已成功導出 {safe_table} 至 Parquet: {abs_out}")
         return abs_out
 
-    @staticmethod
-    def _clean_df_records(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    @classmethod
+    def _clean_df_records(cls, df: pd.DataFrame) -> List[Dict[str, Any]]:
         """將 DataFrame 轉為乾淨的字典清單，將 NaN / NaT / inf 轉為 None，並對齊隔日 (T+1) 目標價與漲跌幅"""
         if df.empty:
             return []
@@ -1299,6 +1299,40 @@ class DuckDBManager:
                     clean_row["moirai_potential"] = round(((moi_p - curr_p) / curr_p) * 100.0, 2)
 
             records.append(clean_row)
+        return cls._canonicalize_prediction_records(records)
+
+    _KNOWN_NON_MA_PULLBACK_MODELS = ("季線支撐", "多維共振", "Timestral", "TimesFM", "MOIRAI-2", "LSTM")
+    _LEGACY_MA_PULLBACK_PREDICATE = (
+        "(predicted_price IS NULL AND ma60 IS NOT NULL "
+        "AND COALESCE(model_name, '') NOT IN ('季線支撐', '多維共振', 'Timestral', 'TimesFM', 'MOIRAI-2', 'LSTM'))"
+    )
+
+    @classmethod
+    def _canonicalize_prediction_records(cls, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Canonicalize legacy MA pullback rows & tags read from historical DuckDB tables."""
+        for row in records:
+            m_name = row.get("model_name")
+            if (
+                row.get("predicted_price") is None
+                and row.get("ma60") is not None
+                and m_name not in cls._KNOWN_NON_MA_PULLBACK_MODELS
+            ):
+                row["model_name"] = "季線支撐"
+                row["strategy_type"] = "季線支撐"
+            raw_tags = row.get("tags")
+            if isinstance(raw_tags, str) and "買點" in raw_tags:
+                parts = [p.strip() for p in re.split(r"\s*\|\s*", raw_tags) if p.strip()]
+                norm_parts = [
+                    "季線支撐買點" if (p.endswith("買點") and p not in ("季線支撐買點", "均線買點")) else p
+                    for p in parts
+                ]
+                row["tags"] = " | ".join(dict.fromkeys(norm_parts))
+            elif isinstance(raw_tags, list):
+                norm_list = [
+                    "季線支撐買點" if (isinstance(p, str) and p.endswith("買點") and p not in ("季線支撐買點", "均線買點")) else p
+                    for p in raw_tags
+                ]
+                row["tags"] = list(dict.fromkeys(norm_list))
         return records
 
     # =========================================================================
@@ -1367,7 +1401,10 @@ class DuckDBManager:
             where_clauses.append(idx_clause)
             params.extend(idx_params)
         if model_name:
-            where_clauses.append("model_name = ?")
+            if model_name == "季線支撐":
+                where_clauses.append(f"(model_name = ? OR {self._LEGACY_MA_PULLBACK_PREDICATE})")
+            else:
+                where_clauses.append("model_name = ?")
             params.append(model_name)
 
         # 1. 取得最新批次的時間戳記
@@ -1425,7 +1462,10 @@ class DuckDBManager:
         sql = f"""
         WITH ranked AS (
             SELECT *,
-                   ROW_NUMBER() OVER (PARTITION BY ticker, strategy_type ORDER BY timestamp DESC) as rn
+                   ROW_NUMBER() OVER (
+                       PARTITION BY ticker, CASE WHEN {self._LEGACY_MA_PULLBACK_PREDICATE} THEN '季線支撐' ELSE strategy_type END
+                       ORDER BY timestamp DESC
+                   ) as rn
             FROM predictions
             {where_sql}
         )
@@ -1852,7 +1892,7 @@ class DuckDBManager:
         """取得季線支撐技術買點 (MA60/120 回調) 股票"""
         parsed_indices = self._parse_index_names(index_name)
         where_clauses = [
-            "(model_name = '季線支撐' OR strategy_type = '季線支撐' OR pullback_type IS NOT NULL)",
+            f"(model_name = '季線支撐' OR strategy_type = '季線支撐' OR pullback_type IS NOT NULL OR {self._LEGACY_MA_PULLBACK_PREDICATE})",
             "index_name NOT LIKE '%TEST%'",
             "index_name NOT LIKE '%DEBUG%'",
             "index_name NOT LIKE '%SERVICE_KEY%'"
@@ -2004,11 +2044,12 @@ class DuckDBManager:
         取得特定股票代碼之歷史預測軌跡。
         依日期與模型去重，同天若因多指數重疊或多次執行產生多筆記錄，優先保留主要指數 (台灣50) 或最新之預測。
         """
-        sql = """
+        sql = f"""
         WITH ranked AS (
             SELECT *,
                    ROW_NUMBER() OVER (
-                       PARTITION BY SUBSTRING(timestamp, 1, 10), COALESCE(model_name, strategy_type, 'UNKNOWN')
+                       PARTITION BY SUBSTRING(timestamp, 1, 10),
+                                    CASE WHEN {self._LEGACY_MA_PULLBACK_PREDICATE} THEN '季線支撐' ELSE COALESCE(model_name, strategy_type, 'UNKNOWN') END
                        ORDER BY CASE WHEN index_name IN ('台灣50', 'TW0050') THEN 0 ELSE 1 END, timestamp DESC
                    ) as rn
             FROM predictions

@@ -43,14 +43,14 @@
 - **THEN** 系統輸出 `<= 2025-06-30`（`pretraining_contaminated: true`）與 `> 2025-06-30`（`pretraining_contaminated: false`）兩段獨立區段報告
 
 ### Requirement: Purged Embargoed Walk-Forward and Multiple Testing Correction
-系統 SHALL 支援 Purged + Embargoed Walk-Forward（`purge_sessions >= max(horizon, max_holding_days)`、自下一 fold 訓練期扣除 `embargo_sessions`、OOS fold 下限 `>= 30` sessions 預設 `60`、每 fold 重置本金、僅依 IS 選參）與網格多重檢定校正（持久化 `sweep_id`、`trials_tested`、Bonferroni 與 Benjamini-Hochberg FDR）。
+系統 SHALL 支援 Purged + Embargoed Walk-Forward（`purge_sessions >= max(horizon, max_holding_days)`、自下一 fold 訓練期扣除 `embargo_sessions`、OOS fold 下限 `>= 30` sessions 預設 `60`、每 fold 重置本金、僅依 IS 唯一規則選參、禁止無聲拼接不連續淨值），並對網格掃描持久化 `sweep_id`、`trials_tested`、median/IQR 與同 `sweep_id` 家族 Bonferroni / BH-FDR 校正（雙尾 HAC Alpha p-value 與單尾 Rademacher p-value 分開校正）。
 
 #### Scenario: Purged and embargoed walk-forward excludes embargo indices from subsequent train fold
 - **WHEN** 以 `purge_sessions` 與 `embargo_sessions` 切分多組 Walk-Forward fold
-- **THEN** 每個 fold 皆輸出 `train`、`purged`、`test` 與 `embargo` 索引，下一 fold 之 `train` 不包含前一 fold 之 `embargo` 重疊區間，且輸出同家族校正後多重檢定 p-value
+- **THEN** 每個 fold 皆輸出 `train`、`purged`、`test` 與 `embargo` 索引，下一 fold 之 `train` 不包含前一 fold 之 `embargo` 重疊區間，且輸出分家族校正之多重檢定 p-value 與 median/IQR
 
 ### Requirement: Statistically Robust Four-Pillar Proof Metrics
-系統 SHALL 輸出符合嚴格 JSON（`allow_nan=False`）之四大證明指標：OLS CAPM 年化 Alpha 含 Newey-West HAC（`L < N - 2`）與 IR、統一超額報酬 Sharpe/Sortino 含 Bootstrap 95% CI 與單尾 Rademacher 檢定、非負 MDD/Calmar/水下交易日，以及年度與月度報酬矩陣。
+系統 SHALL 對有限輸入 fail-closed 並輸出嚴格 JSON（`allow_nan=False`）之指標：OLS CAPM 年化 Alpha（`252` session 慣例）含 Newey-West HAC（`L < N - 2`）與 IR；口徑一致超額報酬 Sharpe/Sortino（MAR=`r_f`、零下行守衛）、Bootstrap 95% CI（`block_length >= max(ceil(N^(1/3)), max_holding_days)`）與單尾 Rademacher 檢定（保留 `p_value_return` 別名）；非負 MDD/Calmar（`< 252` 日或零回撤回 `null`）、交易日水下天數（含右設限標記）與年／月報酬矩陣。
 
 #### Scenario: Autocorrelated daily returns use bounded Newey-West HAC and aligned excess Sharpe CI
 - **WHEN** 多日持有策略存在正序列相關日報酬並對比高相關基準進行 CAPM 與統計檢定

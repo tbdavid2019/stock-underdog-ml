@@ -16,9 +16,11 @@
   - 同步更新 `core/config.py`（`ENABLED_STRATEGIES` 與 `STRATEGY_WEIGHTS`）、`pipeline/orchestrator.py`、`evaluators/composite_evaluator.py`（`ma_pullback_results`）、`evaluators/formatter.py`、`evaluators/ai_narrative.py`、`database.py`、`data/duckdb_manager.py`（`get_ma_pullback_candidates`，保留 `pullback_type IS NOT NULL` 以向下相容舊版 DuckDB 歷史列）、`data/clef_client.py`、`supabase_schema.sql`。
   - 全面更新對外介面、Agent 工具與文件：REST 端點改為 `GET /api/v1/predictions/ma-pullback`，MCP / WebMCP 工具改為 `get_ma_pullback_stocks`，`packages/888-stock-quant` CLI 子指令改為 `ma-pullback`，同步更新前端 (`api/static/js/app.js`, `api-client.js`, `tab_agent_hub.html`)、`README.md`、`llms.txt`、`skills/stock-quant/SKILL.md` 及 `openspec/specs/`。
 
-- **修正與驗證修補 (`api/routes/predictions.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
-  - 修正 `/api/v1/predictions/history/{ticker}` 在 `ForecastStore` 被測試替身（非 `type` 實例，如 `MagicMock`）或非類別工廠函式覆寫時，`isinstance(store, ForecastStore)` 引發 `TypeError` 並靜默退回空列表的缺陷。
-  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並將 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格文字精簡拆分，消除全數 OpenSpec 驗證警告。
+- **修正與驗證修補 (`api/routes/predictions.py`, `strategies/registry.py`, `data/duckdb_manager.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
+  - 修正 `/api/v1/predictions/history/{ticker}` 對 `ForecastStore.query_records` 的參數下推偵測改以 `inspect.signature` 判斷（支援 `ticker`/`horizon` 或 `**kwargs`），使真實 `ForecastStore`、工廠函式與測試替身皆能正確使用標的與步長過濾。
+  - 強化 `StrategyRegistry.create_strategies()`（`strict=True`）：未知或已退役策略鍵值改為明確拋出含遷移指引之 `ValueError`，避免舊版 `ENABLED_STRATEGIES` 設定被靜默忽略。
+  - 於 `DuckDBManager` 補齊舊版均線策略資料列之結構化識別與標準化（合併 `get_latest_predictions` 跨新舊策略身分分區、擴大 `get_ma_pullback_candidates` 涵蓋 `pullback_type` 為空之舊列，並於讀取時統一歸一為「季線支撐」／「季線支撐買點」）。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
 
 ### 重要限制揭露
 - 由於 REST 路由、內部報告鍵名與 MCP 工具名稱已由舊代號全面切換為 `/api/v1/predictions/ma-pullback`、`ma_pullback_results` 與 `get_ma_pullback_stocks`（`888-stock-quant` CLI 子指令切換為 `ma-pullback`），舊外部呼叫方若仍使用舊路徑、舊報告字典鍵名或舊工具名稱將無法匹配，需同步升級至最新端點與命名。
@@ -51,9 +53,11 @@
   - `FundamentalProvider.get_fundamentals_batch()` 改將所有 DuckDB L2 讀取與 `save_company_fundamentals_batch()` 批次寫入集中回呼叫主執行緒，工作執行緒不再於同進程內混開唯讀／讀寫連線；同時加入總批次超時護欄（`batch_timeout=120.0s`）與無阻塞 executor 關閉機制，防止 Yahoo Finance 限流／卡死連線拖垮整個早盤排程。
   - `DuckDBManager._init_schema()` 先執行唯讀快速結構檢查，既有資料庫於啟動時無需再搶寫入鎖或開 `read_only=False`；`duckdb_write_lock` 預設逾時由 `15.0s` 放寬至 `60.0s`，跨容器鎖衝突重試上調至 `max_retries=8`（單步退避上限 3 秒），降低 `cron` 與 API 並存時發生 `DuckDBBusyError` 的機率。
 
-- **修正與驗證修補 (`api/routes/predictions.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
-  - 修正 `/api/v1/predictions/history/{ticker}` 在 `ForecastStore` 被測試替身（非 `type` 實例，如 `MagicMock`）或非類別工廠函式覆寫時，`isinstance(store, ForecastStore)` 引發 `TypeError` 並靜默退回空列表的缺陷。
-  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並將 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格文字精簡拆分，消除全數 OpenSpec 驗證警告。
+- **修正與驗證修補 (`api/routes/predictions.py`, `strategies/registry.py`, `data/duckdb_manager.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
+  - 修正 `/api/v1/predictions/history/{ticker}` 對 `ForecastStore.query_records` 的參數下推偵測改以 `inspect.signature` 判斷（支援 `ticker`/`horizon` 或 `**kwargs`），使真實 `ForecastStore`、工廠函式與測試替身皆能正確使用標的與步長過濾。
+  - 強化 `StrategyRegistry.create_strategies()`（`strict=True`）：未知或已退役策略鍵值改為明確拋出含遷移指引之 `ValueError`，避免舊版 `ENABLED_STRATEGIES` 設定被靜默忽略。
+  - 於 `DuckDBManager` 補齊舊版均線策略資料列之結構化識別與標準化（合併 `get_latest_predictions` 跨新舊策略身分分區、擴大 `get_ma_pullback_candidates` 涵蓋 `pullback_type` 為空之舊列，並於讀取時統一歸一為「季線支撐」／「季線支撐買點」）。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
 
 ### 重要限制揭露
 - 若透過上游反向代理（如 Nginx／Cloudflare）運作且須阻擋特定高頻無頭爬蟲（例如 `meta-webindexer`），仍需搭配邊緣 WAF 或 Nginx 規則攔截，程式層僅負責降低既有公開端點與 Sitemap 暴露之資源消耗。
@@ -77,9 +81,11 @@
   - 新增嚴格唯讀 REST 查詢端點（`/api/v1/paper/accounts/{account_id}/summary|trades|equity-curve` 與分頁 `/api/v1/backtest/runs`、`runs/{run_id}`），強制 `read_only=True` 與 `429 → 422 → 401 → 404 → 503` 狀態碼順序。
   - 主站新增唯讀「回測證明 & 模擬盤」分頁，呈現四大證明 KPI 卡、4 顆正交防作弊燈號、Chart.js 淨值 vs 大盤基準曲線、容量掃描表、多策略同台 PK 表與模擬帳戶持倉／交易分頁表。
 
-- **修正與驗證修補 (`api/routes/predictions.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
-  - 修正 `/api/v1/predictions/history/{ticker}` 在 `ForecastStore` 被測試替身（非 `type` 實例，如 `MagicMock`）或非類別工廠函式覆寫時，`isinstance(store, ForecastStore)` 引發 `TypeError` 並靜默退回空列表的缺陷。
-  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並將 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格文字精簡拆分，消除全數 OpenSpec 驗證警告。
+- **修正與驗證修補 (`api/routes/predictions.py`, `strategies/registry.py`, `data/duckdb_manager.py`, `test/test_performance_dashboard.py`, `openspec/`)**：
+  - 修正 `/api/v1/predictions/history/{ticker}` 對 `ForecastStore.query_records` 的參數下推偵測改以 `inspect.signature` 判斷（支援 `ticker`/`horizon` 或 `**kwargs`），使真實 `ForecastStore`、工廠函式與測試替身皆能正確使用標的與步長過濾。
+  - 強化 `StrategyRegistry.create_strategies()`（`strict=True`）：未知或已退役策略鍵值改為明確拋出含遷移指引之 `ValueError`，避免舊版 `ENABLED_STRATEGIES` 設定被靜默忽略。
+  - 於 `DuckDBManager` 補齊舊版均線策略資料列之結構化識別與標準化（合併 `get_latest_predictions` 跨新舊策略身分分區、擴大 `get_ma_pullback_candidates` 涵蓋 `pullback_type` 為空之舊列，並於讀取時統一歸一為「季線支撐」／「季線支撐買點」）。
+  - 修正 `test/test_performance_dashboard.py` 抽取 Vue computed property 邊界至 `btAuditBadges`，並完善 `openspec/specs/fastapi-rest-service/spec.md` 與 `openspec/changes/daily-portfolio-backtest-and-paper-loop` 規格拆段，達成零警告同時保留全數驗收契約（含獨立校正家族、median/IQR、禁止靜默拼接折線、bootstrap 區塊下界與 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單例外）。
 
 ### 重要限制揭露
 - 本階段不連接任何真實券商實盤下單 API，模擬盤與回測皆於本機處理且強制標示 `simulated: true`。

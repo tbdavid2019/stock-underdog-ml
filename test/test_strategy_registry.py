@@ -47,6 +47,11 @@ class TestStrategyRegistry(unittest.TestCase):
         with self.assertRaises(ValueError):
             StrategyRegistry.get_strategy("non_existent_strategy_xyz")
 
+    def test_create_strategies_fails_loudly_on_unknown_or_retired_key(self):
+        with self.assertRaises(ValueError) as ctx:
+            StrategyRegistry.create_strategies(["legacy_retired_ma_key"])
+        self.assertIn("ma_pullback", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

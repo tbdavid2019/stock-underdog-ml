@@ -25,7 +25,7 @@
 - **THEN** 重跑直接讀取凍結意圖快照略過已提交之第 1、2 筆，補完第 3 至 5 筆並冪等重建持倉／帳戶風控狀態，現金、持倉、持有天數與高點淨值完全等同於一次順利完成
 
 ### Requirement: Read-Only Paper Portfolio and Backtest Proof Query API Alignment
-系統 SHALL 提供受速率限制且強制 `read_only=True` 執行之唯讀查詢端點：`/api/v1/paper/accounts/{account_id}/summary|trades|equity-curve` 與 `/api/v1/backtest/runs`、`/api/v1/backtest/runs/{run_id}`。端點 MUST 採 Fail-Closed 認證、強制 `429 → 422 → 401 → 404 → 503` 狀態碼優先順序、嚴禁寫入或真實下單且通過嚴格 JSON 驗證。
+系統 SHALL 提供受速率限制且強制 `read_only=True` 執行之唯讀查詢端點：`/api/v1/paper/accounts/{account_id}/summary|trades|equity-curve` 與 `/api/v1/backtest/runs`、`/api/v1/backtest/runs/{run_id}`。私有帳戶與全部回測端點採 Fail-Closed 認證（僅 `PUBLIC_PAPER_ACCOUNT_IDS` 白名單帳戶免驗證唯讀），強制 `429 → 422 → 401 → 404 → 503` 優先順序、嚴禁寫入或下單且通過嚴格 JSON 驗證。
 
 #### Scenario: Paper and backtest pagination and payload bounds
 - **WHEN** 客戶端呼叫 `GET /api/v1/paper/accounts/{account_id}/trades`（`limit` 1..200、`offset >= 0`）或 `GET /api/v1/backtest/runs`（`limit` 1..100、`offset >= 0`），或存取 `summary`、`equity-curve`、`runs/{run_id}`

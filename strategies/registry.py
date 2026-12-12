@@ -40,16 +40,42 @@ class StrategyRegistry:
         """List all currently registered strategy identifiers"""
         return list(cls._registry.keys())
 
+    _OPTIONAL_ML_STRATEGIES = frozenset({"timesfm", "timestral", "moirai"})
+
     @classmethod
-    def create_strategies(cls, names: List[str]) -> List[BaseStrategy]:
-        """Instantiate multiple strategies from a list of names"""
+    def create_strategies(cls, names: List[str], *, strict: bool = True) -> List[BaseStrategy]:
+        """Instantiate multiple strategies from a list of names.
+
+        Optional ML strategies may degrade gracefully when heavy model backends are
+        unavailable, whereas unknown or retired strategy keys fail loudly when
+        ``strict=True`` so stale configuration is never silently dropped.
+        """
         strategies = []
         for name in names:
+            normalized_name = str(name or "").strip().lower()
+            if not normalized_name:
+                continue
+            if normalized_name not in cls._registry:
+                if normalized_name in cls._OPTIONAL_ML_STRATEGIES or not strict:
+                    logger.error(
+                        "❌ 初始化策略 '%s' 失敗: strategy backend unavailable (available=%s)",
+                        name,
+                        list(cls._registry.keys()),
+                    )
+                    continue
+                raise ValueError(
+                    f"Unknown or retired strategy '{name}' in ENABLED_STRATEGIES. "
+                    f"Available: {list(cls._registry.keys())}. "
+                    "Use 'ma_pullback' for the MA60/MA120 trend pullback strategy."
+                )
             try:
-                strat = cls.get_strategy(name)
+                strat = cls.get_strategy(normalized_name)
                 strategies.append(strat)
             except Exception as e:
-                logger.error(f"❌ 初始化策略 '{name}' 失敗: {e}")
+                if normalized_name in cls._OPTIONAL_ML_STRATEGIES or not strict:
+                    logger.error(f"❌ 初始化策略 '{name}' 失敗: {e}")
+                    continue
+                raise
         return strategies
 
 

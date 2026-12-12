@@ -1,3 +1,4 @@
+import inspect
 import logging
 import threading
 import time
@@ -426,7 +427,14 @@ def get_ticker_history(
     try:
         store = ForecastStore(db.db_path, read_only=True)
         now_iso = datetime.now(timezone.utc).isoformat()
-        if isinstance(ForecastStore, type) and isinstance(store, ForecastStore):
+        query_sig = inspect.signature(store.query_records)
+        supports_pushdown = (
+            "ticker" in query_sig.parameters and "horizon" in query_sig.parameters
+        ) or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in query_sig.parameters.values()
+        )
+        if supports_pushdown:
             evidence = store.query_records(
                 as_of=now_iso,
                 ticker=resolved["ticker"],

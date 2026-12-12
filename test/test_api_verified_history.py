@@ -28,6 +28,8 @@ def test_history_exposes_only_verified_actual_for_matching_forecast():
     with patch("api.routes.predictions.ForecastStore", return_value=store):
         response = TestClient(app).get("/api/v1/predictions/history/AAPL")
     assert response.status_code == 200
+    assert store.query_records.call_args.kwargs.get("ticker") == "AAPL"
+    assert store.query_records.call_args.kwargs.get("horizon") == 1
     rows = response.json()["data"]
     first = next(r for r in rows if r.get("forecast_id") == "f1")
     second = next(r for r in rows if r.get("forecast_id") == "f2")
