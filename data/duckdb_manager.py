@@ -149,6 +149,9 @@ class DuckDBManager:
         "watchlist_items",
         "earnings_calls",
         "global_daily_bars",
+        "backtest_runs",
+        "paper_sleeve_signal_history",
+        "paper_allocator_state",
     )
 
     def _schema_ready_read_only(self) -> bool:
@@ -164,6 +167,14 @@ class DuckDBManager:
                     return False
                 con.execute("SELECT decision_slot FROM podcast_episodes LIMIT 0")
                 con.execute("SELECT tri_model_consensus FROM predictions LIMIT 0")
+                con.execute(
+                    "SELECT regime_history_json, sleeve_weights_history_json, sleeve_attribution_json "
+                    "FROM backtest_runs LIMIT 0"
+                )
+                con.execute(
+                    "SELECT prev_sleeve_weights_json, current_sleeve_weights_json, last_decision_session "
+                    "FROM paper_allocator_state LIMIT 0"
+                )
             return True
         except Exception:
             return False
@@ -804,6 +815,9 @@ class DuckDBManager:
                     summary_json VARCHAR NOT NULL,
                     equity_curve_json VARCHAR,
                     trades_json VARCHAR,
+                    regime_history_json VARCHAR,
+                    sleeve_weights_history_json VARCHAR,
+                    sleeve_attribution_json VARCHAR,
                     created_at TIMESTAMPTZ NOT NULL
                 );
 
@@ -866,7 +880,32 @@ class DuckDBManager:
                     completed_at TIMESTAMPTZ,
                     UNIQUE (account_id, decision_session)
                 );
-                """);
+
+                CREATE TABLE IF NOT EXISTS paper_sleeve_signal_history (
+                    account_id VARCHAR NOT NULL,
+                    decision_session DATE NOT NULL,
+                    sleeve_id VARCHAR NOT NULL,
+                    sleeve_type VARCHAR NOT NULL,
+                    config_sha256 VARCHAR NOT NULL,
+                    scores_json VARCHAR NOT NULL,
+                    is_contaminated BOOLEAN NOT NULL DEFAULT FALSE,
+                    recorded_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (account_id, decision_session, sleeve_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS paper_allocator_state (
+                    account_id VARCHAR PRIMARY KEY,
+                    config_sha256 VARCHAR NOT NULL,
+                    prev_sleeve_weights_json VARCHAR NOT NULL,
+                    current_sleeve_weights_json VARCHAR NOT NULL,
+                    last_decision_session DATE NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL
+                );
+                """)
+
+                con.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS regime_history_json VARCHAR;")
+                con.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS sleeve_weights_history_json VARCHAR;")
+                con.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS sleeve_attribution_json VARCHAR;")
 
                 # Schema migration for existing installations
                 try:

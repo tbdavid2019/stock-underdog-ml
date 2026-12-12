@@ -4,6 +4,8 @@ test/test_duckdb.py - 測試 DuckDB 本地資料庫模組
 
 import os
 import unittest
+from unittest.mock import patch
+import duckdb
 import pandas as pd
 from data.duckdb_manager import DuckDBManager
 from data.macro import MacroState
@@ -828,6 +830,145 @@ class TestDuckDBManager(unittest.TestCase):
         cands = self.mgr.get_ma_pullback_candidates()
         cand_tks = {c["ticker"] for c in cands}
         self.assertEqual(cand_tks, {"2317.TW"})
+
+    def test_legacy_duckdb_migration_adds_multi_sleeve_columns_and_tables(self):
+        """驗證舊版 28 欄 backtest_runs 且缺少新表的 DuckDB 會觸發安全遷移且具冪等性"""
+        legacy_db = "test/scratch/test_legacy_multi_sleeve_migration.duckdb"
+        partial_db = "test/scratch/test_partial_backtest_runs_probe.duckdb"
+        for path in (legacy_db, partial_db):
+            if os.path.exists(path):
+                os.remove(path)
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(path)
+
+        legacy_backtest_runs_ddl = """
+            CREATE TABLE backtest_runs (
+                run_id VARCHAR PRIMARY KEY,
+                parent_run_id VARCHAR,
+                sweep_id VARCHAR,
+                fold_id VARCHAR,
+                trial_id VARCHAR,
+                market VARCHAR NOT NULL,
+                currency VARCHAR NOT NULL,
+                strategy_name VARCHAR NOT NULL,
+                run_type VARCHAR NOT NULL,
+                report_tier VARCHAR NOT NULL,
+                status VARCHAR NOT NULL,
+                vintage_id VARCHAR,
+                data_snapshot_sha256 VARCHAR NOT NULL,
+                code_version VARCHAR NOT NULL,
+                cost_schedule_version VARCHAR NOT NULL,
+                no_pretraining_contamination BOOLEAN NOT NULL,
+                no_oos_parameter_selection BOOLEAN NOT NULL,
+                no_survivorship_bias BOOLEAN NOT NULL,
+                no_lookahead_verified BOOLEAN NOT NULL,
+                trials_tested INTEGER NOT NULL DEFAULT 1,
+                capacity_basis VARCHAR,
+                risk_free_basis VARCHAR,
+                config_sha256 VARCHAR NOT NULL,
+                config_json VARCHAR NOT NULL,
+                summary_json VARCHAR NOT NULL,
+                equity_curve_json VARCHAR,
+                trades_json VARCHAR,
+                created_at TIMESTAMPTZ NOT NULL
+            );
+        """
+
+        try:
+            # 先建立完整舊版表結構，再將 backtest_runs 降為舊版 28 欄並移除兩張新表
+            DuckDBManager(db_path=legacy_db)
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(legacy_db)
+            with duckdb.connect(legacy_db, read_only=False) as con:
+                con.execute("DROP TABLE paper_sleeve_signal_history;")
+                con.execute("DROP TABLE paper_allocator_state;")
+                con.execute("DROP TABLE backtest_runs;")
+                con.execute(legacy_backtest_runs_ddl)
+                con.execute(
+                    """
+                    INSERT INTO backtest_runs VALUES (
+                        'legacy-run-1', NULL, NULL, NULL, NULL,
+                        'TW', 'TWD', 'ma_pullback', 'single', 'exploratory', 'completed',
+                        NULL, 'snap-sha', 'v1', 'cost-v1',
+                        TRUE, TRUE, FALSE, TRUE, 1,
+                        'open_volume', 'taiwan_1y', 'cfg-sha', '{}', '{}',
+                        NULL, NULL, TIMESTAMPTZ '2026-01-01 00:00:00+00'
+                    )
+                    """
+                )
+
+            # 即使新表存在但 backtest_runs 缺 3 個 JSON 欄，欄位探針仍應判定未就緒
+            DuckDBManager(db_path=partial_db)
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(partial_db)
+            with duckdb.connect(partial_db, read_only=False) as con:
+                con.execute("DROP TABLE backtest_runs;")
+                con.execute(legacy_backtest_runs_ddl)
+
+            partial_probe_mgr = DuckDBManager(db_path=partial_db, init_schema=False)
+            self.assertFalse(partial_probe_mgr._schema_ready_read_only())
+
+            pre_mgr = DuckDBManager(db_path=legacy_db, init_schema=False)
+            self.assertFalse(pre_mgr._schema_ready_read_only())
+
+            migrated_mgr = DuckDBManager(db_path=legacy_db)
+            self.assertTrue(migrated_mgr._schema_ready_read_only())
+
+            # 驗證即使重跑完整 _init_schema() 亦具冪等性
+            with patch.object(migrated_mgr, "_schema_ready_read_only", return_value=False):
+                self.assertTrue(migrated_mgr._init_schema())
+            self.assertTrue(migrated_mgr._schema_ready_read_only())
+
+            with duckdb.connect(legacy_db, read_only=True) as con:
+                tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+                self.assertIn("paper_sleeve_signal_history", tables)
+                self.assertIn("paper_allocator_state", tables)
+
+                bt_cols = [row[1] for row in con.execute("PRAGMA table_info('backtest_runs')").fetchall()]
+                self.assertEqual(len(bt_cols), 31)
+                self.assertIn("regime_history_json", bt_cols)
+                self.assertIn("sleeve_weights_history_json", bt_cols)
+                self.assertIn("sleeve_attribution_json", bt_cols)
+
+                signal_cols = [
+                    row[1] for row in con.execute("PRAGMA table_info('paper_sleeve_signal_history')").fetchall()
+                ]
+                self.assertEqual(
+                    signal_cols,
+                    [
+                        "account_id",
+                        "decision_session",
+                        "sleeve_id",
+                        "sleeve_type",
+                        "config_sha256",
+                        "scores_json",
+                        "is_contaminated",
+                        "recorded_at",
+                    ],
+                )
+
+                state_cols = [
+                    row[1] for row in con.execute("PRAGMA table_info('paper_allocator_state')").fetchall()
+                ]
+                self.assertEqual(
+                    state_cols,
+                    [
+                        "account_id",
+                        "config_sha256",
+                        "prev_sleeve_weights_json",
+                        "current_sleeve_weights_json",
+                        "last_decision_session",
+                        "updated_at",
+                    ],
+                )
+
+                migrated_row = con.execute(
+                    "SELECT run_id, regime_history_json, sleeve_weights_history_json, sleeve_attribution_json "
+                    "FROM backtest_runs WHERE run_id = 'legacy-run-1'"
+                ).fetchone()
+                self.assertEqual(migrated_row, ("legacy-run-1", None, None, None))
+        finally:
+            for path in (legacy_db, partial_db):
+                DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(path)
+                if os.path.exists(path):
+                    os.remove(path)
 
 
 if __name__ == "__main__":

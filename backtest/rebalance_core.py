@@ -108,6 +108,16 @@ def _finite_pos(val: Any) -> float | None:
         return None
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _build_returns_matrix(
     tickers: Sequence[str],
     adj_bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -358,32 +368,59 @@ def plan_rebalance_session(
     # Group / sector mapping
     sec_map = {tk: str((sector_map or {}).get(tk) or "general") for tk in universe_tks}
     excluded_from_optimizer: list[str] = []
+
+    macro_exp_val = float(macro_exposure)
+    if not math.isfinite(macro_exp_val):
+        raise ValueError(f"macro_exposure must be finite, got {macro_exposure!r}")
+    base_max_total = min(float(spec.max_total_weight), float(risk_policy.max_total))
+    effective_cap = max(
+        0.0,
+        min(base_max_total, macro_exp_val),
+    )
+    macro_cap_reduced = effective_cap < base_max_total - 1e-12 or effective_cap <= 0.0
+    current_invested_weight = sum(current_weights.get(tk, 0.0) for tk in active_states)
+    remaining_invested_weight = sum(
+        current_weights.get(tk, 0.0)
+        for tk in active_states
+        if tk not in forced_zero
+    )
+
+    def _cap_scale(weight_sum: float) -> float:
+        if effective_cap <= 0.0:
+            return 0.0
+        if weight_sum > effective_cap + 1e-9:
+            return effective_cap / weight_sum
+        return 1.0
+
     if not ks_state["allow_new_buys"]:
-        # Kill-switch blocks all new buys; allow reductions & forced exits only
+        # Kill-switch blocks all new buys; allow reductions, cap scaling & forced exits only
+        hold_scale = _cap_scale(remaining_invested_weight) if macro_cap_reduced else 1.0
         target_weights = {
-            tk: (0.0 if tk in forced_zero else current_weights.get(tk, 0.0))
+            tk: (0.0 if tk in forced_zero else current_weights.get(tk, 0.0) * hold_scale)
             for tk in universe_tks
         }
         solver_status = "kill_switch_no_new_buys"
     elif not is_rebalance_day:
+        hold_scale = _cap_scale(remaining_invested_weight) if macro_cap_reduced else 1.0
         target_weights = {
-            tk: (0.0 if tk in forced_zero else current_weights.get(tk, 0.0))
+            tk: (0.0 if tk in forced_zero else current_weights.get(tk, 0.0) * hold_scale)
             for tk in universe_tks
         }
-        solver_status = "non_rebalance_exit_only"
+        if hold_scale < 1.0 - 1e-12 and remaining_invested_weight > 0.0:
+            solver_status = "non_rebalance_cap_reduction"
+        else:
+            solver_status = "non_rebalance_exit_only"
     elif len(ret_tks) >= 1 and ret_mat.shape[0] >= 30:
-        # Align optimizer universe to tickers with covariance history; preserve held weights outside ret_tks
+        # Align optimizer universe to tickers with covariance history; scale/preserve held weights outside ret_tks
         ret_tk_set = set(ret_tks)
         excluded_from_optimizer = sorted(tk for tk in universe_tks if tk not in ret_tk_set)
+        preserved_scale = _cap_scale(remaining_invested_weight)
         preserved_weight = sum(
-            current_weights.get(tk, 0.0)
+            current_weights.get(tk, 0.0) * preserved_scale
             for tk in active_states
             if tk not in ret_tk_set and tk not in forced_zero
         )
-        opt_max_total = max(
-            0.0,
-            min(spec.max_total_weight, float(macro_exposure), risk_policy.max_total) - preserved_weight,
-        )
+        opt_max_total = max(0.0, effective_cap - preserved_weight)
         opt_res = optimize_portfolio_weights_admm(
             expected_returns={tk: exp_rets[tk] for tk in ret_tks},
             returns_history=ret_mat,
@@ -401,33 +438,33 @@ def plan_rebalance_session(
         opt_w = opt_res.get("weights", {})
         target_weights = {}
         for tk in universe_tks:
-            if tk in forced_zero:
+            if tk in forced_zero or effective_cap <= 0.0:
                 target_weights[tk] = 0.0
             elif tk in ret_tk_set:
                 target_weights[tk] = float(opt_w.get(tk, 0.0))
             elif tk in active_states:
-                target_weights[tk] = float(current_weights.get(tk, 0.0))
+                target_weights[tk] = float(current_weights.get(tk, 0.0)) * preserved_scale
             else:
                 target_weights[tk] = 0.0
         solver_status = str(opt_res.get("solver_status", "unknown"))
     else:
-        # Fallback deterministic equal weight across non-forced top candidates; preserve held positions outside top_candidates
+        # Fallback deterministic equal weight across non-forced top candidates; scale/preserve held positions outside top_candidates
         top_candidate_set = set(top_candidates)
         excluded_from_optimizer = sorted(
             tk for tk in active_states if tk not in top_candidate_set and tk not in forced_zero
         )
-        preserved_weight = sum(current_weights.get(tk, 0.0) for tk in excluded_from_optimizer)
-        eligible = [tk for tk in top_candidates if tk not in forced_zero and exp_rets.get(tk, 0.0) > 0.0]
-        cap_total = max(
-            0.0,
-            min(spec.max_total_weight, float(macro_exposure), risk_policy.max_total) - preserved_weight,
+        preserved_scale = _cap_scale(remaining_invested_weight)
+        preserved_weight = sum(
+            current_weights.get(tk, 0.0) * preserved_scale for tk in excluded_from_optimizer
         )
+        eligible = [tk for tk in top_candidates if tk not in forced_zero and exp_rets.get(tk, 0.0) > 0.0]
+        cap_total = max(0.0, effective_cap - preserved_weight)
         target_weights = {}
         for tk in universe_tks:
-            if tk in forced_zero:
+            if tk in forced_zero or effective_cap <= 0.0:
                 target_weights[tk] = 0.0
             elif tk in active_states and tk not in top_candidate_set:
-                target_weights[tk] = float(current_weights.get(tk, 0.0))
+                target_weights[tk] = float(current_weights.get(tk, 0.0)) * preserved_scale
             else:
                 target_weights[tk] = 0.0
         if eligible and cap_total > 0.0:
@@ -436,9 +473,18 @@ def plan_rebalance_session(
                 target_weights[tk] = raw_w
         solver_status = "insufficient_cov_equal_weight_fallback"
 
-    # Enforce forced-zero and same-session no-rebuy guarantee
+    # Enforce forced-zero, same-session no-rebuy guarantee, and global exposure cap
     for tk in forced_zero:
         target_weights[tk] = 0.0
+    if effective_cap <= 0.0:
+        for tk in target_weights:
+            target_weights[tk] = 0.0
+    elif is_rebalance_day or macro_cap_reduced:
+        total_target_w = sum(max(0.0, float(w)) for w in target_weights.values())
+        if total_target_w > effective_cap + 1e-9:
+            norm_scale = effective_cap / total_target_w
+            for tk in target_weights:
+                target_weights[tk] = max(0.0, float(target_weights[tk])) * norm_scale
 
     # 5. Correlation groups & account snapshot for RiskPolicy.assess_order
     if ret_mat.shape[0] >= 20 and len(ret_tks) >= 2:
@@ -496,15 +542,23 @@ def plan_rebalance_session(
     cash_buf = max(0.0, 1.0 - float(spec.cash_buffer_bps) / 10000.0)
     sell_orders: list[dict[str, Any]] = []
     buy_orders: list[dict[str, Any]] = []
+    unorderable_sell_weight = 0.0
+    pre_rejected_sell_weight = 0.0
+    unmet_cap_reduction_weight = 0.0
+    is_cap_reduction_active = remaining_invested_weight > effective_cap + 1e-9
 
     for tk in sorted(universe_tks):
         held_qty = float((held_positions.get(tk) or {}).get("quantity") or 0.0)
-        ref_px = prev_raw_closes.get(tk)
-        if ref_px is None or ref_px <= 0.0:
-            continue
         tgt_w = float(target_weights.get(tk, 0.0))
         tgt_val = tgt_w * equity
         cur_val = pos_market_values.get(tk, 0.0)
+        ref_px = prev_raw_closes.get(tk)
+        if ref_px is None or ref_px <= 0.0:
+            if held_qty > 0.0 and equity > 0.0 and (
+                tk in forced_zero or tgt_w == 0.0 or tgt_val < cur_val
+            ):
+                unorderable_sell_weight += max(0.0, current_weights.get(tk, 0.0) - tgt_w)
+            continue
 
         if tk in forced_zero or tgt_w == 0.0:
             if held_qty > 0.0:
@@ -546,10 +600,14 @@ def plan_rebalance_session(
                 else:
                     if allowed < eff_lot:
                         sell_orders.append({"order": order, "risk_decision": risk_dec, "pre_rejected": True})
+                        if equity > 0.0:
+                            pre_rejected_sell_weight += (float(order["quantity"]) * ref_px) / equity
                     elif allowed < sell_qty:
                         adj_qty = int(math.floor(allowed / eff_lot) * eff_lot)
                         if adj_qty < eff_lot:
                             sell_orders.append({"order": order, "risk_decision": risk_dec, "pre_rejected": True})
+                            if equity > 0.0:
+                                pre_rejected_sell_weight += (float(order["quantity"]) * ref_px) / equity
                         else:
                             order["quantity"] = adj_qty
                             sell_orders.append({"order": order, "risk_decision": risk_dec})
@@ -585,15 +643,21 @@ def plan_rebalance_session(
                 allowed = int(risk_dec.get("allowed_quantity") or 0)
                 if allowed < lot:
                     sell_orders.append({"order": order, "risk_decision": risk_dec, "pre_rejected": True})
+                    if equity > 0.0:
+                        pre_rejected_sell_weight += (float(order["quantity"]) * ref_px) / equity
                 elif allowed < trim_qty:
                     adj_qty = int(math.floor(allowed / lot) * lot)
                     if adj_qty < lot:
                         sell_orders.append({"order": order, "risk_decision": risk_dec, "pre_rejected": True})
+                        if equity > 0.0:
+                            pre_rejected_sell_weight += (float(order["quantity"]) * ref_px) / equity
                     else:
                         order["quantity"] = adj_qty
                         sell_orders.append({"order": order, "risk_decision": risk_dec})
                 else:
                     sell_orders.append({"order": order, "risk_decision": risk_dec})
+            elif is_cap_reduction_active and equity > 0.0:
+                unmet_cap_reduction_weight += max(0.0, (cur_val - tgt_val) / equity)
 
     # Estimate post-sell cash budget conservatively using cash_buffer_bps on available_cash
     expected_sell_proceeds = 0.0
@@ -674,12 +738,28 @@ def plan_rebalance_session(
             # Keep rejected plan record for transparent reporting if desired
             buy_orders.append({"order": order, "risk_decision": risk_dec, "pre_rejected": True})
 
+    if not math.isfinite(unorderable_sell_weight):
+        unorderable_sell_weight = 0.0
+    unorderable_sell_weight = max(0.0, min(1.0, float(unorderable_sell_weight)))
+    if not math.isfinite(unmet_cap_reduction_weight):
+        unmet_cap_reduction_weight = 0.0
+    unmet_cap_reduction_weight = max(0.0, min(1.0, float(unmet_cap_reduction_weight)))
+    plan_unliquidated_weight = unorderable_sell_weight + pre_rejected_sell_weight + unmet_cap_reduction_weight
+    if not math.isfinite(plan_unliquidated_weight):
+        plan_unliquidated_weight = 0.0
+    plan_unliquidated_weight = max(0.0, min(1.0, float(plan_unliquidated_weight)))
+
     return {
         "decision_session": decision_iso,
         "decision_at": decision_utc_iso,
         "equity_pre_decision": equity,
         "cash_pre_decision": float(cash),
         "available_cash_budget": available_cash_budget,
+        "effective_max_total_weight": float(effective_cap),
+        "current_invested_weight": float(current_invested_weight),
+        "unorderable_sell_weight": float(unorderable_sell_weight),
+        "unmet_cap_reduction_weight": float(unmet_cap_reduction_weight),
+        "unliquidated_halted_weight": float(plan_unliquidated_weight),
         "data_fresh": data_fresh,
         "missing_price_tickers": sorted(missing_price_tickers),
         "correlation_degraded": corr_degraded,
@@ -766,6 +846,75 @@ def _recompute_buy_fill_for_cash(
     }
 
 
+def _recompute_buy_fill_for_exposure_cap(
+    fill: Mapping[str, Any],
+    order: Mapping[str, Any],
+    remaining_buy_notional: float,
+    costs: CostSchedule,
+    capacity_mode: str,
+) -> dict[str, Any]:
+    """Scale down a buy fill by `lot_size` so post-fill invested weight stays within `effective_max_total_weight`."""
+    filled_qty = int(fill.get("filled_quantity") or 0)
+    if filled_qty <= 0:
+        return dict(fill)
+
+    gross_val = float(fill.get("gross_value") or 0.0)
+    if gross_val <= remaining_buy_notional + 1e-9:
+        return dict(fill)
+
+    requested = int(order["quantity"])
+    lot = int(order.get("lot_size") or costs.lot_size)
+    exec_px = float(fill["fill_price"])
+    affordable_qty = 0
+    if exec_px > 0.0 and remaining_buy_notional > 0.0:
+        cand = min(
+            filled_qty,
+            int(math.floor(((remaining_buy_notional + 1e-9) / exec_px) / lot)) * lot,
+        )
+        while cand >= lot and cand * exec_px > remaining_buy_notional + 1e-9:
+            cand -= lot
+        if cand >= lot:
+            affordable_qty = cand
+
+    if affordable_qty < lot:
+        return {
+            "fill_id": fill["fill_id"],
+            "ticker": order["ticker"],
+            "side": "buy",
+            "requested_quantity": requested,
+            "filled_quantity": 0,
+            "cancelled_quantity": requested,
+            "remaining_quantity": 0,
+            "status": "rejected",
+            "reason": "exposure_cap_exceeded",
+            "cost_version": fill.get("cost_version", costs.version),
+            "session": fill.get("session"),
+            "capacity_basis": capacity_mode,
+            "fill_price": 0.0,
+            "gross_value": 0.0,
+            "commission": 0.0,
+            "tax": 0.0,
+            "slippage_bps": 0.0,
+            "net_cash_change": 0.0,
+        }
+
+    notional = exec_px * affordable_qty
+    comm = max(costs.minimum_commission, notional * costs.commission_rate)
+    return {
+        **dict(fill),
+        "status": "partially_filled" if affordable_qty < requested else "filled",
+        "reason": "exposure_cap_exceeded",
+        "filled_quantity": affordable_qty,
+        "cancelled_quantity": requested - affordable_qty,
+        "remaining_quantity": 0,
+        "gross_value": notional,
+        "commission": comm,
+        "tax": 0.0,
+        "net_cash_change": -notional - comm,
+        "capacity_basis": capacity_mode,
+    }
+
+
 def execute_planned_rebalance(
     *,
     plan: Mapping[str, Any],
@@ -781,6 +930,33 @@ def execute_planned_rebalance(
     updated_pos_states = {
         k: dict(v) for k, v in (plan["exit_eval"].get("updated_states") or {}).items()
     }
+    equity_ref = _finite_pos(plan.get("equity_pre_decision"))
+    if equity_ref is None:
+        sell_notional_sum = sum(
+            float(item["order"].get("quantity") or 0.0) * float(item["order"].get("price") or 0.0)
+            for item in plan["planned_orders"]
+            if item["order"].get("side") == "sell"
+        )
+        fallback_eq = float(starting_cash) + sell_notional_sum
+        if math.isfinite(fallback_eq) and fallback_eq > 0.0:
+            equity_ref = fallback_eq
+    unliquidated_sell_notional = 0.0
+
+    raw_eff_cap = _finite_float(plan.get("effective_max_total_weight"))
+    if raw_eff_cap is None:
+        raw_eff_cap = min(float(spec.max_total_weight), float(spec.to_risk_policy().max_total))
+    effective_cap = max(0.0, float(raw_eff_cap))
+
+    cur_inv_w = _finite_float(plan.get("current_invested_weight"))
+    if equity_ref is not None and equity_ref > 0.0:
+        if cur_inv_w is not None:
+            invested_notional = max(0.0, float(cur_inv_w) * float(equity_ref))
+        else:
+            cash_pre = _finite_float(plan.get("cash_pre_decision"))
+            cash_ref = cash_pre if cash_pre is not None else float(starting_cash)
+            invested_notional = max(0.0, float(equity_ref) - float(cash_ref))
+    else:
+        invested_notional = 0.0
 
     for item in plan["planned_orders"]:
         order = dict(item["order"])
@@ -789,6 +965,11 @@ def execute_planned_rebalance(
         fill_id = deterministic_fill_id(order["order_id"])
 
         if item.get("pre_rejected"):
+            if order.get("side") == "sell":
+                req_qty = int(order.get("quantity") or 0)
+                ref_px = _finite_pos(order.get("price"))
+                if req_qty > 0 and ref_px is not None:
+                    unliquidated_sell_notional += float(req_qty) * ref_px
             executions.append({
                 "order": order,
                 "risk_decision": risk_dec,
@@ -886,12 +1067,31 @@ def execute_planned_rebalance(
                 fill.setdefault("net_cash_change", 0.0)
             if order["side"] == "buy":
                 fill = _recompute_buy_fill_for_cash(fill, order, running_cash, order_costs, spec.capacity_mode)
+                if equity_ref is not None and equity_ref > 0.0:
+                    max_invested_notional = effective_cap * float(equity_ref)
+                    remaining_buy_notional = max(0.0, max_invested_notional - invested_notional)
+                    fill = _recompute_buy_fill_for_exposure_cap(
+                        fill, order, remaining_buy_notional, order_costs, spec.capacity_mode
+                    )
 
         allowed_qty = int(risk_dec.get("allowed_quantity") or 0)
         filled_qty = int(fill.get("filled_quantity") or 0)
         filled_above_allowed = filled_qty > allowed_qty
 
         running_cash += float(fill.get("net_cash_change") or 0.0)
+        if order["side"] == "sell":
+            if filled_qty > 0:
+                sell_ref_px = _finite_pos(order.get("price")) or _finite_pos(fill.get("fill_price"))
+                if sell_ref_px is not None:
+                    invested_notional = max(0.0, invested_notional - float(filled_qty) * sell_ref_px)
+            req_qty = int(order.get("quantity") or 0)
+            unfilled_qty = max(0, req_qty - filled_qty)
+            if unfilled_qty > 0:
+                ref_px = _finite_pos(order.get("price")) or _finite_pos(fill.get("fill_price"))
+                if ref_px is not None:
+                    unliquidated_sell_notional += float(unfilled_qty) * ref_px
+        elif order["side"] == "buy" and filled_qty > 0:
+            invested_notional += float(fill.get("gross_value") or 0.0)
         if order["side"] == "sell" and order.get("is_mandatory_exit") and tk in updated_pos_states:
             updated_pos_states[tk] = reconcile_position_exit_execution(
                 updated_pos_states[tk],
@@ -905,9 +1105,23 @@ def execute_planned_rebalance(
             "fill": fill,
         })
 
+    base_unorderable = _finite_pos(plan.get("unorderable_sell_weight")) or 0.0
+    base_unmet_cap = _finite_pos(plan.get("unmet_cap_reduction_weight")) or 0.0
+    exec_unliquidated_w = (
+        (unliquidated_sell_notional / equity_ref)
+        if (equity_ref is not None and equity_ref > 0.0)
+        else 0.0
+    )
+    unliquidated_halted_weight = base_unorderable + base_unmet_cap + exec_unliquidated_w
+    if not math.isfinite(unliquidated_halted_weight):
+        unliquidated_halted_weight = 0.0
+    unliquidated_halted_weight = max(0.0, min(1.0, float(unliquidated_halted_weight)))
+
     return {
         "executions": executions,
         "ending_cash_estimated": running_cash,
         "updated_position_risk_states": updated_pos_states,
         "kill_switch": plan["kill_switch"],
+        "unmet_cap_reduction_weight": float(base_unmet_cap),
+        "unliquidated_halted_weight": float(unliquidated_halted_weight),
     }

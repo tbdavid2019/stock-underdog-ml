@@ -37,6 +37,13 @@ from backtest.rebalance_core import (
     execute_planned_rebalance,
     plan_rebalance_session,
 )
+from backtest.regime_allocator import (
+    RegimeAllocatorSpec,
+    compute_regime_performance_breakdown,
+    compute_rolling_decay_windows,
+    derive_adj_open,
+    spearman_rank_ic,
+)
 from backtest.signal_engine import (
     StrategySpec,
     canonical_json,
@@ -332,6 +339,30 @@ def _load_risk_free_series(
     }
 
 
+def _is_explicit_delisting_pit_visible(
+    dl_entry: Mapping[str, Any],
+    decision_utc: datetime,
+    pit_mode: str,
+) -> bool:
+    """Return True if a delisting record is visible at `decision_utc` for universe filtering."""
+    if not dl_entry.get("from_explicit"):
+        return True
+    avail_raw = dl_entry.get("available_at")
+    if avail_raw is None:
+        return True
+    avail_utc = _parse_aware_utc(avail_raw)
+    if avail_utc is None or avail_utc > decision_utc:
+        return False
+    ing_raw = dl_entry.get("ingested_at")
+    if pit_mode == "live_pit":
+        ing_utc = _parse_aware_utc(ing_raw)
+        if ing_utc is None or ing_utc > decision_utc:
+            return False
+    elif ing_raw is not None and _parse_aware_utc(ing_raw) is None:
+        return False
+    return True
+
+
 def _resolve_delistings(
     bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]],
     explicit_delistings: Mapping[str, Mapping[str, Any]] | None,
@@ -342,14 +373,24 @@ def _resolve_delistings(
             dd = bar.get("delisted_date")
             dr = _finite_float(bar.get("delist_return"))
             if dd is not None and dr is not None:
-                resolved[tk] = {"delisted_date": _parse_date(dd, "delisted_date"), "delist_return": dr}
+                resolved[tk] = {
+                    "delisted_date": _parse_date(dd, "delisted_date"),
+                    "delist_return": dr,
+                    "from_explicit": False,
+                }
     if explicit_delistings:
         for tk, info in explicit_delistings.items():
             clean_tk = str(tk).strip().upper()
             dd = info.get("delisted_date")
             dr = _finite_float(info.get("delist_return"))
             if dd is not None and dr is not None:
-                resolved[clean_tk] = {"delisted_date": _parse_date(dd, "delisted_date"), "delist_return": dr}
+                resolved[clean_tk] = {
+                    "delisted_date": _parse_date(dd, "delisted_date"),
+                    "delist_return": dr,
+                    "from_explicit": True,
+                    "available_at": info.get("available_at"),
+                    "ingested_at": info.get("ingested_at"),
+                }
     return resolved
 
 
@@ -364,6 +405,21 @@ def _persist_backtest_run(
     summary_json = _strict_json(run_row["summary"])
     equity_json = _strict_json(run_row["equity_curve"])
     trades_json = _strict_json(run_row["trades"])
+    regime_history_json = (
+        _strict_json(run_row["regime_history"])
+        if run_row.get("regime_history") is not None
+        else None
+    )
+    sleeve_weights_history_json = (
+        _strict_json(run_row["sleeve_weights_history"])
+        if run_row.get("sleeve_weights_history") is not None
+        else None
+    )
+    sleeve_attribution_json = (
+        _strict_json(run_row["sleeve_attribution"])
+        if run_row.get("sleeve_attribution") is not None
+        else None
+    )
 
     validated_segments = [
         (
@@ -379,6 +435,9 @@ def _persist_backtest_run(
         for seg in segments
     ]
 
+    if hasattr(db_mgr, "_init_schema"):
+        db_mgr._init_schema()
+
     with db_mgr._write_lock(), db_mgr._get_connection(read_only=False) as con:
         con.execute("BEGIN TRANSACTION")
         try:
@@ -386,8 +445,24 @@ def _persist_backtest_run(
             con.execute("DELETE FROM backtest_runs WHERE run_id = ?", [run_row["run_id"]])
             con.execute(
                 """
-                INSERT INTO backtest_runs VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                INSERT INTO backtest_runs (
+                    run_id, parent_run_id, sweep_id, fold_id, trial_id,
+                    market, currency, strategy_name, run_type, report_tier,
+                    status, vintage_id, data_snapshot_sha256, code_version, cost_schedule_version,
+                    no_pretraining_contamination, no_oos_parameter_selection, no_survivorship_bias, no_lookahead_verified,
+                    trials_tested, capacity_basis, risk_free_basis, config_sha256,
+                    config_json, summary_json, equity_curve_json, trades_json,
+                    regime_history_json, sleeve_weights_history_json, sleeve_attribution_json,
+                    created_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?
                 )
                 """,
                 [
@@ -418,18 +493,456 @@ def _persist_backtest_run(
                     summary_json,
                     equity_json,
                     trades_json,
+                    regime_history_json,
+                    sleeve_weights_history_json,
+                    sleeve_attribution_json,
                     run_row["created_at"],
                 ],
             )
             for seg_params in validated_segments:
                 con.execute(
-                    "INSERT INTO backtest_run_segments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    """
+                    INSERT INTO backtest_run_segments (
+                        run_id, segment_name, start_date, end_date,
+                        pretraining_contaminated, signal_coverage_ratio, summary_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
                     list(seg_params),
                 )
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")
             raise
+
+
+def _needs_forecast_store(spec: StrategySpec) -> bool:
+    if spec.signal_source == "foundation_model":
+        return True
+    if spec.signal_source == "multi_sleeve" and spec.sleeves:
+        return any(s.sleeve_type == "foundation_model" for s in spec.sleeves)
+    return False
+
+
+def _table_exists(con: Any, table_name: str) -> bool:
+    try:
+        row = con.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?",
+            [table_name],
+        ).fetchone()
+        return bool(row and row[0] > 0)
+    except Exception:
+        return False
+
+
+def _table_columns(con: Any, table_name: str) -> set[str]:
+    try:
+        rows = con.execute(f"PRAGMA table_info('{table_name}')").fetchall()
+        return {str(r[1]).lower() for r in rows}
+    except Exception:
+        return set()
+
+
+def _parse_inst_date_val(raw: Any) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    s = str(raw).strip()
+    if not s:
+        return None
+    if len(s) == 8 and s.isdigit():
+        try:
+            return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+        except ValueError:
+            return None
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
+def _compute_data_snapshot_sha256(
+    *,
+    spec: StrategySpec,
+    tickers: Sequence[str],
+    start_d: date,
+    end_d: date,
+    resolved_vintage: str | None,
+    vintages_seen: Sequence[str],
+    bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]],
+    all_query_tickers: Sequence[str],
+    covariate_store: CovariateStore | None = None,
+    forecast_store: ForecastStore | None = None,
+    delistings: Mapping[str, Mapping[str, Any]] | None = None,
+    db_mgr: DuckDBManager | None = None,
+) -> str:
+    """Compute deterministic SHA-256 over all PIT inputs consumed by the run."""
+    end_decision_utc = market_decision_timestamp(end_d, spec.market).astimezone(timezone.utc)
+    digest_items = [
+        (
+            b["ticker"],
+            b["date"].isoformat(),
+            b.get("vintage_id"),
+            _finite_float(b.get("raw_open")),
+            derive_adj_open(b),
+            _finite_float(b.get("raw_high")),
+            _finite_float(b.get("raw_low")),
+            _finite_float(b.get("raw_close")),
+            _finite_float(b.get("adj_close")),
+            b.get("volume_shares"),
+            b.get("open_volume_shares"),
+            _finite_float(b.get("split_ratio")),
+            _finite_float(b.get("cash_dividend")),
+            bool(b.get("suspended", False)),
+            _parse_aware_utc(b.get("available_at"))
+            or (str(b.get("available_at")) if b.get("available_at") is not None else None),
+            _parse_aware_utc(b.get("ingested_at"))
+            or (str(b.get("ingested_at")) if b.get("ingested_at") is not None else None),
+            _finite_float(b.get("delist_return")),
+            b["delisted_date"].isoformat() if isinstance(b.get("delisted_date"), date) else b.get("delisted_date"),
+        )
+        for tk in sorted(all_query_tickers)
+        for b in sorted(bars_by_ticker.get(tk, ()), key=lambda x: x["date"])
+    ]
+
+    explicit_delist_digest: list[tuple[str, str | None, float | None]] = []
+    if delistings:
+        for tk in sorted(delistings.keys()):
+            info = delistings[tk]
+            dd = info.get("delisted_date")
+            dd_iso = _parse_date(dd, "delisted_date").isoformat() if dd is not None else None
+            explicit_delist_digest.append((str(tk).strip().upper(), dd_iso, _finite_float(info.get("delist_return"))))
+
+    macro_digest_items: list[tuple[Any, ...]] = []
+    if covariate_store is not None and (
+        spec.signal_source == "multi_sleeve"
+        or spec.use_macro_regime_gate
+        or str(spec.risk_free_source or "zero").strip().upper() not in ("ZERO", "CONSTANT")
+    ):
+        series_ids = [
+            "VIX",
+            "HYG_IEF_PRICE_RATIO",
+            "HYG",
+            "IEF",
+            "UST_10Y_2Y",
+            "UST_10Y",
+            "UST_2Y",
+            "EFFR",
+            "DFF",
+            "DGS2",
+        ]
+        rf_src = str(spec.risk_free_source or "").strip()
+        if rf_src and rf_src.upper() not in ("ZERO", "CONSTANT"):
+            for alias in _RF_SERIES_ALIASES.get(rf_src.upper(), (rf_src,)):
+                if alias not in series_ids:
+                    series_ids.append(alias)
+        cov_mode = "live_pit" if spec.pit_mode == "live_pit" else "replay"
+        try:
+            obs_map = covariate_store.get_observations_batch(
+                series_ids,
+                as_of=end_decision_utc,
+                include_revisions=True,
+                mode=cov_mode,
+            )
+        except duckdb.CatalogException:
+            obs_map = {}
+        for sid in sorted(obs_map.keys()):
+            for obs in obs_map[sid]:
+                obs_d = obs.observation_date.isoformat() if isinstance(obs.observation_date, date) else str(obs.observation_date)
+                macro_digest_items.append(
+                    (
+                        str(obs.series_id),
+                        obs_d,
+                        _finite_float(obs.value),
+                        _parse_aware_utc(obs.available_at),
+                        _parse_aware_utc(obs.ingested_at),
+                        str(obs.revision or ""),
+                        str(obs.source or ""),
+                    )
+                )
+        macro_digest_items.sort(key=lambda x: (x[0], x[1], str(x[3] or ""), str(x[4] or ""), x[5], x[6]))
+
+    forecast_digest_items: list[tuple[Any, ...]] = []
+    if forecast_store is not None and _needs_forecast_store(spec):
+        ticker_set = {str(t).strip().upper() for t in tickers if str(t).strip()}
+        try:
+            fc_rows = forecast_store.query_records(
+                as_of=end_decision_utc.isoformat(),
+                strict_tz=True,
+                market=spec.market,
+            )
+        except duckdb.CatalogException:
+            fc_rows = []
+        for entry in fc_rows:
+            f = entry.get("forecast")
+            if not isinstance(f, Mapping):
+                continue
+            tk = str(f.get("ticker") or "").strip().upper()
+            if ticker_set and tk not in ticker_set:
+                continue
+            fid = str(entry.get("forecast_id") or f.get("forecast_id") or "")
+            forecast_digest_items.append(
+                (
+                    fid,
+                    tk,
+                    str(f.get("model_name") or f.get("model") or ""),
+                    str(f.get("model_revision") or ""),
+                    int(f.get("horizon", 0) or 0),
+                    str(f.get("target_date") or ""),
+                    str(f.get("issued_at") or ""),
+                    _finite_float(f.get("predicted_price", f.get("prediction"))),
+                    _finite_float(f.get("current_price", f.get("price_basis_value"))),
+                    _parse_aware_utc(entry.get("created_at")),
+                )
+            )
+        forecast_digest_items.sort(key=lambda x: (x[1], x[5], x[0]))
+
+    need_inst = spec.market == "TW" and (
+        (spec.signal_source == "factor_composite" and spec.inst_weight > 0.0)
+        or (
+            spec.signal_source == "multi_sleeve"
+            and any(s.sleeve_type == "institutional_flow" for s in (spec.sleeves or ()))
+        )
+    )
+    need_fundamentals = (
+        spec.signal_source == "factor_composite"
+        and spec.use_sec_mops_fundamentals
+        and spec.fundamental_weight > 0.0
+    ) or (
+        spec.signal_source == "multi_sleeve"
+        and any(s.sleeve_type == "fundamental_pit" for s in (spec.sleeves or ()))
+    )
+    need_black_swans = bool(spec.use_black_swan_filter)
+
+    inst_digest_items: list[tuple[Any, ...]] = []
+    fundamental_digest_items: list[tuple[Any, ...]] = []
+    black_swan_digest_items: list[tuple[Any, ...]] = []
+    clean_digest_tickers = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    if (
+        (need_inst or need_fundamentals or need_black_swans)
+        and clean_digest_tickers
+        and db_mgr is not None
+        and getattr(db_mgr, "enabled", True)
+        and hasattr(db_mgr, "_get_connection")
+    ):
+        try:
+            with db_mgr._get_connection(read_only=True) as con:
+                tk_ph = ",".join("?" for _ in clean_digest_tickers)
+                if need_inst and _table_exists(con, "tw_institutional_daily"):
+                    cols = _table_columns(con, "tw_institutional_daily")
+                    avail_col = "available_at" if "available_at" in cols else "NULL AS available_at"
+                    ingest_col = "ingested_at" if "ingested_at" in cols else "NULL AS ingested_at"
+                    raw_codes = sorted({tk.split(".")[0] for tk in clean_digest_tickers})
+                    rc_ph = ",".join("?" for _ in raw_codes)
+                    inst_rows = con.execute(
+                        f"""
+                        SELECT date, ticker, raw_code, total_net, created_at, {avail_col}, {ingest_col}
+                        FROM tw_institutional_daily
+                        WHERE UPPER(ticker) IN ({tk_ph}) OR UPPER(raw_code) IN ({rc_ph})
+                        """,
+                        [*clean_digest_tickers, *raw_codes],
+                    ).fetchall()
+                    for r_date, r_tk, r_code, r_net, r_created, r_avail, r_ingest in inst_rows:
+                        inst_d = _parse_inst_date_val(r_date)
+                        if inst_d is None or inst_d > end_d:
+                            continue
+                        avail_utc = _parse_aware_utc(r_avail) if r_avail is not None else None
+                        if r_avail is not None and (avail_utc is None or avail_utc > end_decision_utc):
+                            continue
+                        ingest_utc = _parse_aware_utc(r_ingest) if r_ingest is not None else None
+                        if r_ingest is not None and ingest_utc is None:
+                            continue
+                        created_utc = _parse_aware_utc(r_created) if r_created is not None else None
+                        if spec.pit_mode == "live_pit":
+                            eff_ing = ingest_utc or created_utc
+                            if eff_ing is None or eff_ing > end_decision_utc:
+                                continue
+                        inst_digest_items.append(
+                            (
+                                inst_d.isoformat(),
+                                str(r_tk or "").strip().upper(),
+                                str(r_code or "").strip().upper(),
+                                _finite_float(r_net),
+                                avail_utc or (str(r_avail) if r_avail is not None else None),
+                                ingest_utc or (str(r_ingest) if r_ingest is not None else None),
+                                created_utc or (str(r_created) if r_created is not None else None),
+                            )
+                        )
+                    inst_digest_items.sort(
+                        key=lambda x: (x[0], x[1], x[2], str(x[4] or ""), str(x[5] or ""), str(x[6] or ""))
+                    )
+
+                if need_fundamentals:
+                    if spec.market == "US" and _table_exists(con, "sec_edgar_pit_facts"):
+                        f_where = [f"UPPER(ticker) IN ({tk_ph})", "available_at <= ?"]
+                        f_params: list[Any] = [*clean_digest_tickers, end_decision_utc]
+                        if spec.pit_mode == "live_pit":
+                            f_where.append("ingested_at <= ?")
+                            f_params.append(end_decision_utc)
+                        f_rows = con.execute(
+                            f"""
+                            SELECT ticker, cik, concept, fiscal_period, form, unit, value,
+                                   filed_date, available_at, ingested_at, accession_no
+                            FROM sec_edgar_pit_facts
+                            WHERE {' AND '.join(f_where)}
+                            ORDER BY ticker, concept, fiscal_period, unit, accession_no
+                            """,
+                            f_params,
+                        ).fetchall()
+                        for r in f_rows:
+                            fundamental_digest_items.append(
+                                (
+                                    str(r[0]).strip().upper(),
+                                    str(r[1]),
+                                    str(r[2]),
+                                    str(r[3]),
+                                    str(r[4]),
+                                    str(r[5]),
+                                    _finite_float(r[6]),
+                                    r[7].isoformat() if isinstance(r[7], date) else str(r[7]),
+                                    _parse_aware_utc(r[8]) or str(r[8]),
+                                    _parse_aware_utc(r[9]) or str(r[9]),
+                                    str(r[10]),
+                                )
+                            )
+                    elif spec.market != "US" and _table_exists(con, "mops_pit_revenue"):
+                        f_where = [f"UPPER(ticker) IN ({tk_ph})", "available_at <= ?"]
+                        f_params = [*clean_digest_tickers, end_decision_utc]
+                        if spec.pit_mode == "live_pit":
+                            f_where.append("ingested_at <= ?")
+                            f_params.append(end_decision_utc)
+                        f_rows = con.execute(
+                            f"""
+                            SELECT ticker, revenue_ym, revenue, yoy_pct, published_date,
+                                   available_at, ingested_at, revision_seq
+                            FROM mops_pit_revenue
+                            WHERE {' AND '.join(f_where)}
+                            ORDER BY ticker, revenue_ym, revision_seq
+                            """,
+                            f_params,
+                        ).fetchall()
+                        for r in f_rows:
+                            fundamental_digest_items.append(
+                                (
+                                    str(r[0]).strip().upper(),
+                                    str(r[1]),
+                                    _finite_float(r[2]),
+                                    _finite_float(r[3]),
+                                    r[4].isoformat() if isinstance(r[4], date) else str(r[4]),
+                                    _parse_aware_utc(r[5]) or str(r[5]),
+                                    _parse_aware_utc(r[6]) or str(r[6]),
+                                    int(r[7]),
+                                )
+                            )
+
+                if need_black_swans:
+                    bs_start_utc = market_decision_timestamp(
+                        start_d - timedelta(days=spec.black_swan_lookback_days + 30),
+                        spec.market,
+                    ).astimezone(timezone.utc)
+                    if spec.market == "US" and _table_exists(con, "sec_edgar_pit_events"):
+                        b_where = [
+                            f"UPPER(ticker) IN ({tk_ph})",
+                            "available_at <= ?",
+                            "available_at >= ?",
+                        ]
+                        b_params: list[Any] = [*clean_digest_tickers, end_decision_utc, bs_start_utc]
+                        if spec.pit_mode == "live_pit":
+                            b_where.append("ingested_at <= ?")
+                            b_params.append(end_decision_utc)
+                        b_rows = con.execute(
+                            f"""
+                            SELECT ticker, cik, accession_no, form, item_code,
+                                   acceptance_ts_utc, available_at, ingested_at, is_black_swan
+                            FROM sec_edgar_pit_events
+                            WHERE {' AND '.join(b_where)}
+                            ORDER BY ticker, accession_no, item_code
+                            """,
+                            b_params,
+                        ).fetchall()
+                        for r in b_rows:
+                            black_swan_digest_items.append(
+                                (
+                                    str(r[0]).strip().upper(),
+                                    str(r[1]),
+                                    str(r[2]),
+                                    str(r[3]),
+                                    str(r[4]),
+                                    _parse_aware_utc(r[5]) or str(r[5]),
+                                    _parse_aware_utc(r[6]) or str(r[6]),
+                                    _parse_aware_utc(r[7]) or str(r[7]),
+                                    bool(r[8]),
+                                )
+                            )
+                    elif spec.market != "US" and _table_exists(con, "mops_pit_events"):
+                        b_where = [
+                            f"UPPER(ticker) IN ({tk_ph})",
+                            "available_at <= ?",
+                            "available_at >= ?",
+                        ]
+                        b_params = [*clean_digest_tickers, end_decision_utc, bs_start_utc]
+                        if spec.pit_mode == "live_pit":
+                            b_where.append("ingested_at <= ?")
+                            b_params.append(end_decision_utc)
+                        b_rows = con.execute(
+                            f"""
+                            SELECT ticker, event_id, revision_seq, clause_code, headline,
+                                   available_at, ingested_at, is_black_swan
+                            FROM mops_pit_events
+                            WHERE {' AND '.join(b_where)}
+                            ORDER BY ticker, event_id, revision_seq
+                            """,
+                            b_params,
+                        ).fetchall()
+                        for r in b_rows:
+                            black_swan_digest_items.append(
+                                (
+                                    str(r[0]).strip().upper(),
+                                    str(r[1]),
+                                    int(r[2]),
+                                    str(r[3]),
+                                    str(r[4]),
+                                    _parse_aware_utc(r[5]) or str(r[5]),
+                                    _parse_aware_utc(r[6]) or str(r[6]),
+                                    bool(r[7]),
+                                )
+                            )
+        except Exception:
+            pass
+
+    payload: dict[str, Any] = {
+        "market": spec.market,
+        "currency": spec.currency,
+        "pit_mode": spec.pit_mode,
+        "vintage_id": resolved_vintage,
+        "vintages_seen": sorted(vintages_seen),
+        "tickers": list(tickers),
+        "benchmark_ticker": spec.benchmark_ticker,
+        "start_date": start_d.isoformat(),
+        "end_date": end_d.isoformat(),
+        "bar_count": len(digest_items),
+        "digest": digest_items,
+    }
+    if explicit_delist_digest:
+        payload["explicit_delistings"] = explicit_delist_digest
+    if macro_digest_items:
+        payload["macro_observations"] = macro_digest_items
+    if forecast_digest_items:
+        payload["forecast_records"] = forecast_digest_items
+    if inst_digest_items:
+        payload["institutional_flow"] = inst_digest_items
+    if fundamental_digest_items:
+        payload["fundamentals"] = fundamental_digest_items
+    if black_swan_digest_items:
+        payload["black_swan_events"] = black_swan_digest_items
+    if spec.signal_source == "multi_sleeve":
+        payload["multi_sleeve_manifest"] = {
+            "sleeves": [s.to_dict() for s in (spec.sleeves or ())],
+            "regime_allocator": spec.regime_allocator.to_dict() if spec.regime_allocator is not None else None,
+        }
+    return compute_canonical_sha256(payload)
 
 
 def _load_market_data_bundle(
@@ -439,14 +952,28 @@ def _load_market_data_bundle(
     end_d: date,
     db_mgr: DuckDBManager,
     extra_lookback_days: int = 0,
+    *,
+    covariate_store: CovariateStore | None = None,
+    forecast_store: ForecastStore | None = None,
 ) -> dict[str, Any]:
     """Load dual-track bars once for single runs, walk-forward folds, or sweeps."""
+    sleeve_max_lb = 0
+    if spec.sleeves:
+        for sl in spec.sleeves:
+            params = sl.params or {}
+            for k in ("momentum_lookback_days", "lookback_days", "ma_trend_window", "ma_window", "vol_window", "window"):
+                v = params.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    sleeve_max_lb = max(sleeve_max_lb, v)
+    bm_win = spec.regime_allocator.benchmark_ma_window if spec.regime_allocator is not None else 0
     lookback_bars = max(
         spec.cov_lookback_days,
         spec.momentum_lookback_days,
         spec.ma_trend_window,
         spec.vol_window,
         spec.atr_window,
+        sleeve_max_lb,
+        bm_win,
         20,
     )
     query_start_d = start_d - timedelta(days=lookback_bars * 3 + 45 + extra_lookback_days)
@@ -521,32 +1048,18 @@ def _load_market_data_bundle(
         sessions = []
 
     resolved_vintage = locked_vintage or (sorted(vintages_seen)[-1] if len(vintages_seen) == 1 else None)
-    digest_items = [
-        (
-            b["ticker"],
-            b["date"].isoformat(),
-            b.get("vintage_id"),
-            b.get("raw_close"),
-            b.get("adj_close"),
-            b.get("volume_shares"),
-        )
-        for tk in sorted(all_query_tickers)
-        for b in sorted(bars_by_ticker.get(tk, ()), key=lambda x: x["date"])
-    ]
-    data_snapshot_sha256 = compute_canonical_sha256(
-        {
-            "market": spec.market,
-            "currency": spec.currency,
-            "pit_mode": spec.pit_mode,
-            "vintage_id": resolved_vintage,
-            "vintages_seen": sorted(vintages_seen),
-            "tickers": list(tickers),
-            "benchmark_ticker": spec.benchmark_ticker,
-            "start_date": start_d.isoformat(),
-            "end_date": end_d.isoformat(),
-            "bar_count": len(digest_items),
-            "digest": digest_items,
-        }
+    data_snapshot_sha256 = _compute_data_snapshot_sha256(
+        spec=spec,
+        tickers=tickers,
+        start_d=start_d,
+        end_d=end_d,
+        resolved_vintage=resolved_vintage,
+        vintages_seen=sorted(vintages_seen),
+        bars_by_ticker=bars_by_ticker,
+        all_query_tickers=all_query_tickers,
+        covariate_store=covariate_store,
+        forecast_store=forecast_store,
+        db_mgr=db_mgr,
     )
 
     return {
@@ -662,11 +1175,36 @@ def _build_segments_for_run(
     risk_free_returns: Sequence[float],
     risk_free_basis: str,
     signal_coverages: Sequence[float],
+    session_contaminated_flags: Sequence[bool] | None = None,
 ) -> list[dict[str, Any]]:
     if not sessions:
         return []
 
-    if spec.signal_source != "foundation_model":
+    if spec.signal_source == "multi_sleeve":
+        flags = list(session_contaminated_flags) if session_contaminated_flags is not None else [False] * len(sessions)
+        pre_idx = [idx for idx, flag in enumerate(flags) if flag]
+        post_idx = [idx for idx, flag in enumerate(flags) if not flag]
+        if not pre_idx:
+            metrics = _compute_metrics_with_aligned_benchmark(
+                portfolio_returns=portfolio_returns,
+                session_dates=sessions,
+                bench_returns=benchmark_returns,
+                risk_free_returns=risk_free_returns,
+                risk_free_basis=risk_free_basis,
+                max_holding_days=max(1, spec.max_holding_days),
+            )
+            cov_avg = float(sum(signal_coverages) / len(signal_coverages)) if signal_coverages else 0.0
+            return [
+                {
+                    "segment_name": "full_sample",
+                    "start_date": sessions[0].isoformat(),
+                    "end_date": sessions[-1].isoformat(),
+                    "pretraining_contaminated": False,
+                    "signal_coverage_ratio": cov_avg,
+                    "summary": {**metrics, "signal_coverage_ratio": cov_avg},
+                }
+            ]
+    elif spec.signal_source != "foundation_model":
         metrics = _compute_metrics_with_aligned_benchmark(
             portfolio_returns=portfolio_returns,
             session_dates=sessions,
@@ -686,14 +1224,14 @@ def _build_segments_for_run(
                 "summary": {**metrics, "signal_coverage_ratio": cov_avg},
             }
         ]
-
-    pre_idx: list[int] = []
-    post_idx: list[int] = []
-    for idx, sig_d in enumerate(signal_dates):
-        if is_pretraining_contaminated(sig_d, spec.model_weight_cutoff_date):
-            pre_idx.append(idx)
-        else:
-            post_idx.append(idx)
+    else:
+        pre_idx = []
+        post_idx = []
+        for idx, sig_d in enumerate(signal_dates):
+            if is_pretraining_contaminated(sig_d, spec.model_weight_cutoff_date):
+                pre_idx.append(idx)
+            else:
+                post_idx.append(idx)
 
     segments: list[dict[str, Any]] = []
     for seg_name, indices, contaminated in (
@@ -728,6 +1266,472 @@ def _build_segments_for_run(
             }
         )
     return segments
+
+
+def _settle_historical_sleeve_signals(
+    *,
+    spec: StrategySpec,
+    t_idx: int,
+    session_t: date,
+    decision_utc: datetime,
+    eval_dates: Sequence[date],
+    past_sleeve_signals: Mapping[tuple[str, int], Mapping[str, Any]],
+    settled_keys: set[tuple[str, int]],
+    settled_sleeve_ic_history: dict[str, list[tuple[int, float, bool]]],
+    settled_ic_by_session_and_sleeve: dict[int, dict[str, float | None]],
+    pre_bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]],
+    raw_pre_map: Mapping[str, Sequence[Mapping[str, Any]]],
+    bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]],
+    delisting_map: Mapping[str, Mapping[str, Any]],
+    db_mgr: DuckDBManager,
+    session_vintage: str | None,
+) -> bool:
+    """Evaluate settled historical sleeve signals (`s + H <= t`) strictly PIT-as-of `decision_utc`."""
+    due_keys = sorted(
+        (
+            (s_idx, sid)
+            for (sid, s_idx), entry in past_sleeve_signals.items()
+            if (sid, s_idx) not in settled_keys and s_idx + int(entry["eval_horizon"]) <= t_idx
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    if not due_keys:
+        return True
+
+    settlement_lookahead_verified = True
+
+    tk_map_cache: dict[str, dict[date, dict[str, Any]]] = {}
+
+    def _get_tk_bar_map(tk: str) -> dict[date, dict[str, Any]]:
+        cached = tk_map_cache.get(tk)
+        if cached is not None:
+            return cached
+        if tk in pre_bars_by_ticker:
+            bars = pre_bars_by_ticker[tk]
+        elif spec.pit_mode == "live_pit":
+            if session_vintage:
+                raw_rows = db_mgr.query_backtest_daily_bars(
+                    market=spec.market,
+                    tickers=[tk],
+                    start_date=eval_dates[0] - timedelta(days=365),
+                    end_date=eval_dates[t_idx],
+                    decision_at=decision_utc,
+                    mode="live_pit",
+                    vintage_id=session_vintage,
+                )
+            else:
+                raw_rows = []
+            bars = _enrich_pre_decision_bars(
+                raw_rows,
+                session_t,
+                decision_utc,
+                pit_mode=spec.pit_mode,
+                stats=None,
+            )
+        else:
+            src_bars = raw_pre_map.get(tk) if tk in raw_pre_map else bars_by_ticker.get(tk, ())
+            bars = _enrich_pre_decision_bars(
+                src_bars,
+                session_t,
+                decision_utc,
+                pit_mode=spec.pit_mode,
+                stats=None,
+            )
+        tk_map = {b["date"]: b for b in bars}
+        tk_map_cache[tk] = tk_map
+        return tk_map
+
+    def _get_pit_delisting_info(tk: str, tk_map: Mapping[date, Mapping[str, Any]]) -> dict[str, Any] | None:
+        cutoff_d = eval_dates[t_idx]
+        bar_delist: dict[str, Any] | None = None
+        for d_bar in sorted(tk_map.keys()):
+            b = tk_map[d_bar]
+            dd_raw = b.get("delisted_date")
+            dr_val = _finite_float(b.get("delist_return"))
+            if dd_raw is None or dr_val is None:
+                continue
+            dd_d = _parse_date(dd_raw, "delisted_date")
+            if dd_d > cutoff_d:
+                continue
+            avail_utc = _parse_aware_utc(b.get("available_at"))
+            if avail_utc is None or avail_utc > decision_utc:
+                continue
+            if spec.pit_mode == "live_pit":
+                ing_utc = _parse_aware_utc(b.get("ingested_at"))
+                if ing_utc is None or ing_utc > decision_utc:
+                    continue
+            elif b.get("ingested_at") is not None and _parse_aware_utc(b.get("ingested_at")) is None:
+                continue
+            bar_delist = {
+                "delisted_date": dd_d,
+                "delist_return": float(dr_val),
+                "ingested_at": b.get("ingested_at"),
+            }
+        if bar_delist is not None:
+            return bar_delist
+
+        explicit_info = delisting_map.get(tk)
+        if explicit_info is not None and explicit_info.get("from_explicit"):
+            dd_d = explicit_info["delisted_date"]
+            if dd_d <= cutoff_d:
+                avail_utc = _parse_aware_utc(explicit_info.get("available_at"))
+                if avail_utc is None or avail_utc > decision_utc:
+                    return None
+                ing_raw = explicit_info.get("ingested_at")
+                if spec.pit_mode == "live_pit":
+                    ing_utc = _parse_aware_utc(ing_raw)
+                    if ing_utc is None or ing_utc > decision_utc:
+                        return None
+                elif ing_raw is not None and _parse_aware_utc(ing_raw) is None:
+                    return None
+                return explicit_info
+        return None
+
+    rolling_window = (
+        int(spec.regime_allocator.rolling_window_sessions)
+        if spec.regime_allocator is not None
+        else RegimeAllocatorSpec().rolling_window_sessions
+    )
+
+    for s_idx, sid in due_keys:
+        entry = past_sleeve_signals[(sid, s_idx)]
+        h = int(entry["eval_horizon"])
+        d_s = eval_dates[s_idx]
+        d_entry = eval_dates[s_idx + 1]
+        d_exit = eval_dates[s_idx + h]
+        scores_s: Mapping[str, float] = entry["scores"]
+        was_contaminated = bool(entry["is_contaminated"])
+        outside_rolling_window = (s_idx + h) <= (t_idx - rolling_window)
+
+        xs: list[float] = []
+        ys: list[float] = []
+        missing_entry_or_exit = False
+        any_exit_bar_visible = False
+        for tk in sorted(scores_s.keys()):
+            sc = _finite_float(scores_s[tk])
+            if sc is None:
+                continue
+            tk_map = _get_tk_bar_map(tk)
+            delist_info = _get_pit_delisting_info(tk, tk_map)
+            is_delist_in_window = (
+                delist_info is not None and d_s < delist_info["delisted_date"] <= d_exit
+            )
+            if is_delist_in_window and delist_info is not None:
+                ing_dl = _parse_aware_utc(delist_info.get("ingested_at"))
+                if ing_dl is not None and ing_dl > decision_utc:
+                    settlement_lookahead_verified = False
+            bar_exit = tk_map.get(d_exit)
+            if bar_exit is not None or is_delist_in_window:
+                any_exit_bar_visible = True
+
+            bar_entry = tk_map.get(d_entry)
+            if bar_entry is None:
+                if not (is_delist_in_window and delist_info["delisted_date"] <= d_entry):
+                    missing_entry_or_exit = True
+                continue
+            ing_entry = _parse_aware_utc(bar_entry.get("ingested_at"))
+            if ing_entry is not None and ing_entry > decision_utc:
+                settlement_lookahead_verified = False
+            if bar_entry.get("suspended"):
+                continue
+            adj_open_entry = derive_adj_open(bar_entry)
+            if adj_open_entry is None or adj_open_entry <= 0.0:
+                continue
+
+            if is_delist_in_window and delist_info is not None:
+                delist_d = delist_info["delisted_date"]
+                if delist_d <= d_entry:
+                    continue
+                last_adj: float | None = None
+                last_cand_bar: Mapping[str, Any] | None = None
+                for d_cand in sorted((d for d in tk_map if d_entry <= d < delist_d), reverse=True):
+                    b_cand = tk_map[d_cand]
+                    if b_cand.get("suspended"):
+                        continue
+                    ac = _finite_float(b_cand.get("adj_close"))
+                    if ac is not None and ac > 0.0:
+                        last_adj = ac
+                        last_cand_bar = b_cand
+                        break
+                if last_adj is None or last_cand_bar is None:
+                    missing_entry_or_exit = True
+                    continue
+                ing_cand = _parse_aware_utc(last_cand_bar.get("ingested_at"))
+                if ing_cand is not None and ing_cand > decision_utc:
+                    settlement_lookahead_verified = False
+                ret = (last_adj * (1.0 + float(delist_info["delist_return"])) / adj_open_entry) - 1.0
+            else:
+                if bar_exit is None:
+                    missing_entry_or_exit = True
+                    continue
+                ing_exit = _parse_aware_utc(bar_exit.get("ingested_at"))
+                if ing_exit is not None and ing_exit > decision_utc:
+                    settlement_lookahead_verified = False
+                if bar_exit.get("suspended"):
+                    continue
+                adj_close_exit = _finite_float(bar_exit.get("adj_close"))
+                if adj_close_exit is None or adj_close_exit <= 0.0:
+                    continue
+                ret = (adj_close_exit / adj_open_entry) - 1.0
+
+            if math.isfinite(ret):
+                xs.append(sc)
+                ys.append(float(ret))
+
+        ic_val = spearman_rank_ic(xs, ys)
+        if ic_val is not None:
+            if (not missing_entry_or_exit) or outside_rolling_window:
+                settled_keys.add((sid, s_idx))
+            settled_ic_by_session_and_sleeve.setdefault(s_idx, {})[sid] = ic_val
+            hist_list = settled_sleeve_ic_history.setdefault(sid, [])
+            new_rec = (s_idx, float(ic_val), was_contaminated)
+            for idx_hist, rec in enumerate(hist_list):
+                if rec[0] == s_idx:
+                    hist_list[idx_hist] = new_rec
+                    break
+            else:
+                hist_list.append(new_rec)
+        elif (not missing_entry_or_exit and (any_exit_bar_visible or not scores_s)) or outside_rolling_window:
+            settled_keys.add((sid, s_idx))
+            settled_ic_by_session_and_sleeve.setdefault(s_idx, {})[sid] = None
+            hist_list = settled_sleeve_ic_history.get(sid)
+            if hist_list:
+                settled_sleeve_ic_history[sid] = [rec for rec in hist_list if rec[0] != s_idx]
+
+    return settlement_lookahead_verified
+
+
+def _compute_sleeve_attribution(
+    *,
+    spec: StrategySpec,
+    sleeve_ids: Sequence[str],
+    raw_sessions: Sequence[date],
+    pre_window_dates: Sequence[date],
+    metric_indices: Sequence[int],
+    metric_sessions: Sequence[date],
+    metric_returns: Sequence[float],
+    metric_rf: Sequence[float],
+    metric_bench: Sequence[float | None],
+    metric_sig_dates: Sequence[date],
+    eval_date_to_idx: Mapping[date, int],
+    settled_ic_by_session_and_sleeve: Mapping[int, Mapping[str, float | None]],
+    decision_made_for_exec: Sequence[bool],
+    decision_regime_for_exec: Sequence[str],
+    decision_weights_for_exec: Sequence[Mapping[str, float]],
+    decision_sleeve_scores_for_exec: Sequence[Mapping[str, Mapping[str, float]]],
+    decision_black_swans_for_exec: Sequence[set[str]],
+    bar_lookup: Mapping[str, Mapping[date, Mapping[str, Any]]],
+    delisting_map: Mapping[str, Mapping[str, Any]],
+    initial_cash: float,
+    equity_curve: Sequence[Mapping[str, Any]],
+    net_return: float | None,
+    total_commission: float,
+    total_tax: float,
+    total_slippage_cost: float,
+    total_traded_notional: float,
+    ticker_realized_pnl: Mapping[str, float],
+    ticker_dividends: Mapping[str, float],
+    positions: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build multi-sleeve Gross/Cost/PnL attribution, regime breakdown, and rolling decay windows."""
+    total_cost = float(total_commission + total_tax + total_slippage_cost)
+    cost_drag = float(total_cost / initial_cash)
+    net_ret_val = float(net_return) if net_return is not None and math.isfinite(float(net_return)) else 0.0
+    gross_return = float(net_ret_val + cost_drag)
+    avg_eq = float(np.mean([float(pt["equity"]) for pt in equity_curve])) if equity_curve else float(initial_cash)
+    turnover = float((0.5 * total_traded_notional) / avg_eq) if avg_eq > 0.0 else 0.0
+
+    all_pnl_tickers = sorted(
+        set(ticker_realized_pnl.keys()) | set(ticker_dividends.keys()) | set(positions.keys())
+    )
+    ticker_entries: list[dict[str, Any]] = []
+    for tk in all_pnl_tickers:
+        pos = positions.get(tk)
+        unrealized = (
+            float(pos.get("quantity") or 0.0) * float(pos.get("last_price") or 0.0)
+            - float(pos.get("total_cost") or 0.0)
+            if pos is not None
+            else 0.0
+        )
+        pnl = float(ticker_realized_pnl.get(tk, 0.0) + ticker_dividends.get(tk, 0.0) + unrealized)
+        ticker_entries.append(
+            {
+                "ticker": tk,
+                "pnl": pnl,
+                "return_contribution": float(pnl / initial_cash),
+            }
+        )
+    top_5 = sorted(ticker_entries, key=lambda r: (-r["pnl"], r["ticker"]))[:5]
+    bottom_5 = sorted(ticker_entries, key=lambda r: (r["pnl"], r["ticker"]))[:5]
+
+    sleeve_proxy_returns: dict[str, list[float]] = {sid: [] for sid in sleeve_ids}
+    prev_sleeve_top_tks: dict[str, set[str]] = {sid: set() for sid in sleeve_ids}
+    for idx, session_t in enumerate(raw_sessions):
+        prev_s: date | None = (
+            raw_sessions[idx - 1]
+            if idx > 0
+            else (pre_window_dates[-1] if pre_window_dates else None)
+        )
+        for sid in sleeve_ids:
+            if not decision_made_for_exec[idx]:
+                sleeve_proxy_returns[sid].append(0.0)
+                continue
+            prior_top = prev_sleeve_top_tks[sid]
+            scores_map = decision_sleeve_scores_for_exec[idx].get(sid, {})
+            bs_set = decision_black_swans_for_exec[idx]
+            eligible_tks = [
+                tk for tk in scores_map if not spec.use_black_swan_filter or tk not in bs_set
+            ]
+            top_tks = (
+                sorted(eligible_tks, key=lambda tk: (-float(scores_map[tk]), tk))[: spec.top_k]
+                if scores_map
+                else []
+            )
+            top_tks_set = set(top_tks)
+            valid_rets: list[float] = []
+            for tk in sorted(prior_top):
+                if tk in top_tks_set:
+                    continue
+                delist_info = delisting_map.get(tk)
+                if delist_info is not None and delist_info["delisted_date"] == session_t:
+                    valid_rets.append(float(delist_info["delist_return"]))
+            for tk in top_tks:
+                delist_info = delisting_map.get(tk)
+                if delist_info is not None and delist_info["delisted_date"] == session_t:
+                    if tk in prior_top:
+                        valid_rets.append(float(delist_info["delist_return"]))
+                    continue
+                b_t = bar_lookup.get(tk, {}).get(session_t)
+                if b_t is None or b_t.get("suspended"):
+                    continue
+                ac_t = _finite_float(b_t.get("adj_close"))
+                if ac_t is None or ac_t <= 0.0:
+                    continue
+                if tk in prior_top:
+                    if prev_s is None:
+                        continue
+                    b_prev = bar_lookup.get(tk, {}).get(prev_s)
+                    if b_prev is None or b_prev.get("suspended"):
+                        continue
+                    ac_prev = _finite_float(b_prev.get("adj_close"))
+                    if ac_prev is not None and ac_prev > 0.0:
+                        valid_rets.append(float((ac_t / ac_prev) - 1.0))
+                else:
+                    ao_t = derive_adj_open(b_t)
+                    if ao_t is not None and ao_t > 0.0:
+                        valid_rets.append(float((ac_t / ao_t) - 1.0))
+            prev_sleeve_top_tks[sid] = {
+                tk
+                for tk in top_tks
+                if not (delisting_map.get(tk) is not None and delisting_map[tk]["delisted_date"] <= session_t)
+            }
+            sleeve_proxy_returns[sid].append(float(np.mean(valid_rets)) if valid_rets else 0.0)
+
+    sleeve_contributions: dict[str, float] = {}
+    for sid in sleeve_ids:
+        if metric_indices:
+            comp = 1.0
+            for i in metric_indices:
+                w_i = float(decision_weights_for_exec[i].get(sid, 0.0))
+                r_i = float(sleeve_proxy_returns[sid][i])
+                comp *= 1.0 + w_i * r_i
+            sleeve_contributions[sid] = float(comp - 1.0)
+        else:
+            sleeve_contributions[sid] = 0.0
+
+    interaction_and_cost_residual = float(net_ret_val - sum(sleeve_contributions.values()))
+
+    metric_regimes = [decision_regime_for_exec[i] for i in metric_indices]
+    metric_dates_str = [d.isoformat() for d in metric_sessions]
+    all_bm_finite = bool(metric_bench) and all(
+        r is not None and math.isfinite(float(r)) for r in metric_bench
+    )
+    bm_arg = [float(r) for r in metric_bench] if all_bm_finite else None
+    portfolio_active_mask = [decision_made_for_exec[i] for i in metric_indices]
+
+    portfolio_by_regime = compute_regime_performance_breakdown(
+        metric_returns,
+        metric_regimes,
+        rf_returns=metric_rf,
+        benchmark_returns=bm_arg,
+        dates=metric_dates_str,
+        active_mask=portfolio_active_mask,
+    )
+    sleeves_by_regime: dict[str, Any] = {}
+    for sid in sleeve_ids:
+        s_rets = [sleeve_proxy_returns[sid][i] for i in metric_indices]
+        s_mask = [
+            decision_made_for_exec[i] and (float(decision_weights_for_exec[i].get(sid, 0.0)) > 1e-12)
+            for i in metric_indices
+        ]
+        sleeves_by_regime[sid] = compute_regime_performance_breakdown(
+            s_rets,
+            metric_regimes,
+            rf_returns=metric_rf,
+            benchmark_returns=bm_arg,
+            dates=metric_dates_str,
+            active_mask=s_mask,
+        )
+
+    bm_excess_series: list[float | None] = [
+        (metric_returns[k] - float(metric_bench[k]))
+        if (metric_bench[k] is not None and math.isfinite(float(metric_bench[k])))
+        else None
+        for k in range(len(metric_indices))
+    ]
+    rolling_decay_windows = compute_rolling_decay_windows(
+        bm_excess_series,
+        metric_dates_str,
+        metric_regimes,
+        entity_id="portfolio",
+        metric_type="rolling_60d_benchmark_excess_return",
+        window=60,
+        min_consecutive=20,
+    )
+    for sid in sleeve_ids:
+        ic_series: list[float | None] = [
+            settled_ic_by_session_and_sleeve.get(eval_date_to_idx[metric_sig_dates[k]], {}).get(sid)
+            if metric_sig_dates[k] in eval_date_to_idx
+            else None
+            for k in range(len(metric_indices))
+        ]
+        rolling_decay_windows.extend(
+            compute_rolling_decay_windows(
+                ic_series,
+                metric_dates_str,
+                metric_regimes,
+                entity_id=sid,
+                metric_type="rolling_60d_rank_ic",
+                window=60,
+                min_consecutive=20,
+            )
+        )
+
+    out = {
+        "gross_return": gross_return,
+        "cost_drag": cost_drag,
+        "net_return": net_ret_val,
+        "turnover": turnover,
+        "cost_breakdown": {
+            "commission": float(total_commission),
+            "tax": float(total_tax),
+            "slippage_cost": float(total_slippage_cost),
+            "total_cost": total_cost,
+        },
+        "top_bottom_tickers": {
+            "top_5": top_5,
+            "bottom_5": bottom_5,
+        },
+        "sleeve_contributions": sleeve_contributions,
+        "interaction_and_cost_residual": interaction_and_cost_residual,
+        "by_regime": {
+            "portfolio": portfolio_by_regime,
+            "sleeves": sleeves_by_regime,
+        },
+        "rolling_decay_windows": rolling_decay_windows,
+    }
+    json.dumps(out, allow_nan=False)
+    return out
 
 
 def _execute_backtest_window(
@@ -767,13 +1771,41 @@ def _execute_backtest_window(
     if start_d > end_d:
         raise ValueError("start_date must be <= end_date")
 
-    bundle = data_bundle or _load_market_data_bundle(spec, clean_tickers, start_d, end_d, db_mgr)
+    bundle = data_bundle or _load_market_data_bundle(
+        spec,
+        clean_tickers,
+        start_d,
+        end_d,
+        db_mgr,
+        covariate_store=covariate_store,
+        forecast_store=forecast_store,
+    )
     bars_by_ticker: dict[str, list[dict[str, Any]]] = bundle["bars_by_ticker"]
     masked_set: set[date] = set(masked_sessions or ())
     raw_sessions: list[date] = [
         d for d in bundle["sessions"]
         if start_d <= d <= end_d and (allowed_sessions is None or d in allowed_sessions)
     ]
+
+    all_query_tickers = list(dict.fromkeys([*clean_tickers, spec.benchmark_ticker]))
+    run_data_snapshot_sha256 = (
+        bundle["data_snapshot_sha256"]
+        if (data_bundle is None and not delistings)
+        else _compute_data_snapshot_sha256(
+            spec=spec,
+            tickers=clean_tickers,
+            start_d=start_d,
+            end_d=end_d,
+            resolved_vintage=bundle["resolved_vintage"],
+            vintages_seen=bundle["vintages_seen"],
+            bars_by_ticker=bars_by_ticker,
+            all_query_tickers=all_query_tickers,
+            covariate_store=covariate_store,
+            forecast_store=forecast_store,
+            delistings=delistings,
+            db_mgr=db_mgr,
+        )
+    )
 
     costs = cost_schedule or default_cost_schedule(spec.market, spec.cost_schedule_version)
     delisting_map = _resolve_delistings(bars_by_ticker, delistings)
@@ -843,7 +1875,7 @@ def _execute_backtest_window(
             "report_tier": "pit_delisting_complete_replay" if no_survivorship_bias else "exploratory_survivorship_biased_replay",
             "status": "insufficient_samples",
             "vintage_id": bundle["resolved_vintage"],
-            "data_snapshot_sha256": bundle["data_snapshot_sha256"],
+            "data_snapshot_sha256": run_data_snapshot_sha256,
             "code_version": resolved_code_version,
             "cost_schedule_version": costs.version,
             "no_pretraining_contamination": spec.signal_source != "foundation_model",
@@ -858,6 +1890,9 @@ def _execute_backtest_window(
             "summary": empty_summary,
             "equity_curve": [],
             "trades": [],
+            "regime_history": [] if spec.signal_source == "multi_sleeve" else None,
+            "sleeve_weights_history": [] if spec.signal_source == "multi_sleeve" else None,
+            "sleeve_attribution": None,
             "created_at": datetime.now(timezone.utc),
         }
         if persist:
@@ -945,12 +1980,54 @@ def _execute_backtest_window(
                     prev_valid_raw_close[tk] = rc
 
     all_signal_sessions_clean = True
+    all_signal_lookahead_verified = True
     last_rebalance_idx = -spec.rebalance_every_n_days
+
+    is_multi_sleeve = spec.signal_source == "multi_sleeve"
+    sleeve_ids: list[str] = [s.sleeve_id for s in (spec.sleeves or ())] if is_multi_sleeve else []
+    sleeve_horizon_map: dict[str, int] = (
+        {s.sleeve_id: int(s.eval_horizon) for s in (spec.sleeves or ())}
+        if is_multi_sleeve
+        else {}
+    )
+    eval_dates: list[date] = (
+        ([pre_window_dates[-1]] + list(raw_sessions))
+        if pre_window_dates
+        else list(raw_sessions)
+    )
+    eval_date_to_idx: dict[date, int] = {d: i for i, d in enumerate(eval_dates)}
+    past_sleeve_signals: dict[tuple[str, int], dict[str, Any]] = {}
+    settled_sleeve_keys: set[tuple[str, int]] = set()
+    settled_sleeve_ic_history: dict[str, list[tuple[int, float, bool]]] = {
+        sid: [] for sid in sleeve_ids
+    }
+    settled_ic_by_session_and_sleeve: dict[int, dict[str, float | None]] = {}
+    prev_sleeve_weights: dict[str, float] | None = None
+    regime_history: list[dict[str, Any]] = []
+    sleeve_weights_history: list[dict[str, Any]] = []
+
+    n_sessions = len(raw_sessions)
+    decision_made_for_exec: list[bool] = [False] * n_sessions
+    decision_regime_for_exec: list[str] = ["insufficient_macro_data"] * n_sessions
+    decision_weights_for_exec: list[dict[str, float]] = [{} for _ in range(n_sessions)]
+    decision_sleeve_scores_for_exec: list[dict[str, dict[str, float]]] = [{} for _ in range(n_sessions)]
+    decision_black_swans_for_exec: list[set[str]] = [set() for _ in range(n_sessions)]
+    session_contaminated_for_exec: list[bool] = [False] * n_sessions
+    contaminated_held_tickers: set[str] = set()
+
+    total_commission = 0.0
+    total_tax = 0.0
+    total_slippage_cost = 0.0
+    total_traded_notional = 0.0
+    ticker_realized_pnl: dict[str, float] = {}
+    ticker_dividends: dict[str, float] = {}
 
     for idx, session_t in enumerate(raw_sessions):
         prev_session: date | None = raw_sessions[idx - 1] if idx > 0 else (pre_window_dates[-1] if pre_window_dates else None)
         session_iso = session_t.isoformat()
         is_masked = session_t in masked_set
+        is_sess_contaminated = False
+        held_contaminated_entering = bool(contaminated_held_tickers & set(positions.keys()))
 
         # 1. Decision & Planning strictly <= decision_at(prev_session)
         plan: dict[str, Any] | None = None
@@ -966,12 +2043,15 @@ def _execute_backtest_window(
             if spec.signal_source == "foundation_model" and is_pretraining_contaminated(sig_date, spec.model_weight_cutoff_date):
                 all_signal_sessions_clean = False
 
-            # Active universe excludes already-delisted tickers
+            # Active universe excludes already-delisted tickers (respecting PIT visibility for explicit delistings)
             tradable_tickers = [
                 tk for tk in clean_tickers
-                if tk not in delisting_map or session_t < delisting_map[tk]["delisted_date"]
+                if tk not in delisting_map
+                or session_t < delisting_map[tk]["delisted_date"]
+                or not _is_explicit_delisting_pit_visible(delisting_map[tk], decision_utc, spec.pit_mode)
             ]
 
+            session_vintage: str | None = None
             if spec.pit_mode == "live_pit":
                 session_vintage = (
                     str(spec.vintage_id).strip()
@@ -1024,6 +2104,40 @@ def _execute_backtest_window(
                 }
                 if spec.signal_source == "foundation_model":
                     sig_kwargs["forecast_store"] = forecast_store
+                elif is_multi_sleeve:
+                    t_idx = eval_date_to_idx[sig_date]
+                    settlement_lookahead_verified = _settle_historical_sleeve_signals(
+                        spec=spec,
+                        t_idx=t_idx,
+                        session_t=session_t,
+                        decision_utc=decision_utc,
+                        eval_dates=eval_dates,
+                        past_sleeve_signals=past_sleeve_signals,
+                        settled_keys=settled_sleeve_keys,
+                        settled_sleeve_ic_history=settled_sleeve_ic_history,
+                        settled_ic_by_session_and_sleeve=settled_ic_by_session_and_sleeve,
+                        pre_bars_by_ticker=pre_bars_by_ticker,
+                        raw_pre_map=raw_pre_map,
+                        bars_by_ticker=bars_by_ticker,
+                        delisting_map=delisting_map,
+                        db_mgr=db_mgr,
+                        session_vintage=session_vintage,
+                    )
+                    if not settlement_lookahead_verified:
+                        all_signal_lookahead_verified = False
+                    sig_kwargs["bars_by_ticker"] = pre_bars_by_ticker
+                    sig_kwargs["forecast_store"] = forecast_store
+                    sig_kwargs["session_index"] = t_idx
+                    sig_kwargs["settled_sleeve_ic_history"] = settled_sleeve_ic_history
+                    sig_kwargs["prev_sleeve_weights"] = prev_sleeve_weights
+                    if spec.pit_mode != "live_pit" and spec.benchmark_ticker in bars_by_ticker:
+                        sig_kwargs["benchmark_bars"] = _enrich_pre_decision_bars(
+                            bars_by_ticker[spec.benchmark_ticker],
+                            session_t,
+                            decision_utc,
+                            pit_mode=spec.pit_mode,
+                            stats=None,
+                        )
                 else:
                     sig_kwargs["bars_by_ticker"] = pre_bars_by_ticker
 
@@ -1035,6 +2149,49 @@ def _execute_backtest_window(
                 )
                 signal_pit_rejected_count += int(sig_meta.get("pit_rejected_count") or 0)
                 signal_coverages.append(float(sig_meta.get("signal_coverage_ratio") or 0.0))
+
+                if is_multi_sleeve:
+                    t_idx = eval_date_to_idx[sig_date]
+                    regime_info = sig_meta["regime_info"]
+                    alloc_result = sig_meta["allocator_result"]
+                    sleeve_results_meta = sig_meta["sleeve_results"]
+                    prev_sleeve_weights = dict(alloc_result["weights"])
+                    regime_history.append(
+                        {
+                            "date": sig_date.isoformat(),
+                            "regime_id": str(regime_info["regime_id"]),
+                            "exposure_cap": float(regime_info["exposure_cap"]),
+                            "no_lookahead_verified": bool(regime_info["no_lookahead_verified"]),
+                        }
+                    )
+                    sleeve_weights_history.append(
+                        {
+                            "date": sig_date.isoformat(),
+                            "weights": {k: float(v) for k, v in alloc_result["weights"].items()},
+                            "effective_max_total_weight": float(alloc_result["effective_max_total_weight"]),
+                            "allocator_mode_active": str(alloc_result["allocator_mode_active"]),
+                        }
+                    )
+                    for sid, s_res in sleeve_results_meta.items():
+                        past_sleeve_signals[(sid, t_idx)] = {
+                            "scores": dict(s_res["scores"]),
+                            "is_contaminated": bool(s_res["is_contaminated"]),
+                            "eval_horizon": sleeve_horizon_map[sid],
+                            "sig_date": sig_date,
+                        }
+                    decision_made_for_exec[idx] = True
+                    decision_regime_for_exec[idx] = str(regime_info["regime_id"])
+                    decision_weights_for_exec[idx] = {k: float(v) for k, v in alloc_result["weights"].items()}
+                    decision_sleeve_scores_for_exec[idx] = {
+                        sid: dict(s_res["scores"]) for sid, s_res in sleeve_results_meta.items()
+                    }
+                    decision_black_swans_for_exec[idx] = set(black_swan_tickers)
+                    is_sess_contaminated = not bool(sig_meta.get("no_pretraining_contamination", True))
+                    if is_sess_contaminated or held_contaminated_entering:
+                        session_contaminated_for_exec[idx] = True
+                        all_signal_sessions_clean = False
+                    if not bool(sig_meta.get("no_lookahead_verified", True)):
+                        all_signal_lookahead_verified = False
             else:
                 signals_by_ticker, black_swan_tickers, macro_exposure = {}, set(), 1.0
                 signal_coverages.append(0.0)
@@ -1079,6 +2236,10 @@ def _execute_backtest_window(
                 all_signal_sessions_clean = False
             signal_coverages.append(0.0)
 
+        if is_multi_sleeve and (is_sess_contaminated or held_contaminated_entering):
+            session_contaminated_for_exec[idx] = True
+            all_signal_sessions_clean = False
+
         # 2. At open of t: Apply corporate actions (split BEFORE dividend, queuing when missing/suspended)
         #    & prepare delisting settlements (cash credited AFTER open execution!).
         pending_delisting_cash = 0.0
@@ -1101,6 +2262,7 @@ def _execute_backtest_window(
                 proceeds = qty * settle_px
                 pending_delisting_cash += proceeds
                 realized = proceeds - float(pos.get("total_cost") or 0.0)
+                ticker_realized_pnl[tk] = ticker_realized_pnl.get(tk, 0.0) + realized
                 delist_record = {
                     "order_id": f"delist_{resolved_run_id}_{tk}_{session_iso}",
                     "ticker": tk,
@@ -1134,6 +2296,7 @@ def _execute_backtest_window(
                     }
                 )
                 del positions[tk]
+                contaminated_held_tickers.discard(tk)
                 position_risk_states.pop(tk, None)
                 pending_corp_actions.pop(tk, None)
                 continue
@@ -1194,6 +2357,8 @@ def _execute_backtest_window(
                                 adj_qty = min(scaled_qty, held_after)
                                 if adj_qty > 0:
                                     ord_obj["quantity"] = adj_qty
+                                    if split_ratio > 0.0 and ord_obj.get("price") is not None:
+                                        ord_obj["price"] = float(ord_obj["price"]) / split_ratio
                                     if adj_qty % costs.lot_size != 0:
                                         ord_obj["lot_size"] = 1
                                         ord_obj["odd_lot_exempt"] = True
@@ -1204,7 +2369,9 @@ def _execute_backtest_window(
                 # 2b. Apply cash dividend SECOND (using post-split share count)
                 cash_div = _finite_float(ca_bar.get("cash_dividend"))
                 if cash_div is not None and cash_div > 0.0:
-                    cash += qty * cash_div
+                    div_cash = qty * cash_div
+                    cash += div_cash
+                    ticker_dividends[tk] = ticker_dividends.get(tk, 0.0) + div_cash
 
         # 3. Execute planned rebalance orders at open of session t
         if not is_masked and plan is not None and plan["planned_orders"]:
@@ -1264,8 +2431,19 @@ def _execute_backtest_window(
                     slip = float(fill.get("slippage_bps") or 0.0)
                     filled_notional_sum += gross
                     filled_slippage_weighted_sum += gross * slip
+                    total_commission += comm
+                    total_tax += tax
+                    total_traded_notional += gross
+                    slip_dec = slip / 10000.0
+                    if side == "buy":
+                        ref_px_no_slip = fill_px / (1.0 + slip_dec) if (1.0 + slip_dec) > 0.0 else fill_px
+                    else:
+                        ref_px_no_slip = fill_px / (1.0 - slip_dec) if (1.0 - slip_dec) > 0.0 else fill_px
+                    total_slippage_cost += abs(fill_px - ref_px_no_slip) * filled_qty
 
                     if side == "buy":
+                        if is_multi_sleeve and is_sess_contaminated:
+                            contaminated_held_tickers.add(tk)
                         if tk not in positions or float(positions[tk].get("quantity") or 0.0) <= 0.0:
                             positions[tk] = {
                                 "quantity": filled_qty,
@@ -1294,12 +2472,15 @@ def _execute_backtest_window(
                             held = float(pos["quantity"])
                             sold = min(filled_qty, held)
                             cost_sold = float(pos["total_cost"]) * (sold / held)
-                            pos["realized_pnl"] = float(pos.get("realized_pnl") or 0.0) + gross - comm - tax - cost_sold
+                            realized_delta = gross - comm - tax - cost_sold
+                            ticker_realized_pnl[tk] = ticker_realized_pnl.get(tk, 0.0) + realized_delta
+                            pos["realized_pnl"] = float(pos.get("realized_pnl") or 0.0) + realized_delta
                             pos["quantity"] = max(0.0, held - sold)
                             pos["total_cost"] = max(0.0, float(pos["total_cost"]) - cost_sold)
                             pos["last_price"] = fill_px
                             if pos["quantity"] <= 1e-9:
                                 del positions[tk]
+                                contaminated_held_tickers.discard(tk)
                                 updated_states.pop(tk, None)
                                 position_entry_dates.pop(tk, None)
                                 pending_corp_actions.pop(tk, None)
@@ -1479,11 +2660,15 @@ def _execute_backtest_window(
     avg_cash_weight = float(sum(cash_weights) / len(cash_weights)) if cash_weights else 1.0
     avg_signal_coverage = float(sum(metric_sig_covs) / len(metric_sig_covs)) if metric_sig_covs else 0.0
 
-    no_pretraining_contamination = (
-        True
-        if spec.signal_source != "foundation_model"
-        else (spec.model_weight_cutoff_date is not None and all_signal_sessions_clean)
-    )
+    if spec.signal_source == "foundation_model":
+        no_pretraining_contamination = bool(
+            spec.model_weight_cutoff_date is not None and all_signal_sessions_clean
+        )
+    elif is_multi_sleeve:
+        no_pretraining_contamination = bool(all_signal_sessions_clean)
+    else:
+        no_pretraining_contamination = True
+
     total_pit_rejected = (
         int(pit_stats["pit_rejected_count"])
         + int(signal_pit_rejected_count)
@@ -1496,6 +2681,7 @@ def _execute_backtest_window(
         and len(bundle["vintages_seen"]) <= 1
         and not live_mixed_vintage_detected
         and (spec.pit_mode != "replay_vintage_id" or bool(bundle["resolved_vintage"]))
+        and all_signal_lookahead_verified
     )
 
     no_surv = bool(no_survivorship_bias)
@@ -1510,6 +2696,7 @@ def _execute_backtest_window(
         else end_d.isoformat()
     )
 
+    metric_contaminated_flags = [session_contaminated_for_exec[i] for i in metric_indices]
     segments = _build_segments_for_run(
         spec=spec,
         sessions=metric_sessions,
@@ -1519,7 +2706,42 @@ def _execute_backtest_window(
         risk_free_returns=metric_rf,
         risk_free_basis=risk_free_basis,
         signal_coverages=metric_sig_covs,
+        session_contaminated_flags=metric_contaminated_flags,
     )
+
+    sleeve_attribution: dict[str, Any] | None = None
+    if is_multi_sleeve:
+        sleeve_attribution = _compute_sleeve_attribution(
+            spec=spec,
+            sleeve_ids=sleeve_ids,
+            raw_sessions=raw_sessions,
+            pre_window_dates=pre_window_dates,
+            metric_indices=metric_indices,
+            metric_sessions=metric_sessions,
+            metric_returns=metric_returns,
+            metric_rf=metric_rf,
+            metric_bench=metric_bench,
+            metric_sig_dates=metric_sig_dates,
+            eval_date_to_idx=eval_date_to_idx,
+            settled_ic_by_session_and_sleeve=settled_ic_by_session_and_sleeve,
+            decision_made_for_exec=decision_made_for_exec,
+            decision_regime_for_exec=decision_regime_for_exec,
+            decision_weights_for_exec=decision_weights_for_exec,
+            decision_sleeve_scores_for_exec=decision_sleeve_scores_for_exec,
+            decision_black_swans_for_exec=decision_black_swans_for_exec,
+            bar_lookup=bar_lookup,
+            delisting_map=delisting_map,
+            initial_cash=float(initial_cash),
+            equity_curve=equity_curve,
+            net_return=four_pillars.get("total_return"),
+            total_commission=total_commission,
+            total_tax=total_tax,
+            total_slippage_cost=total_slippage_cost,
+            total_traded_notional=total_traded_notional,
+            ticker_realized_pnl=ticker_realized_pnl,
+            ticker_dividends=ticker_dividends,
+            positions=positions,
+        )
 
     summary = {
         **four_pillars,
@@ -1594,7 +2816,7 @@ def _execute_backtest_window(
         "report_tier": report_tier,
         "status": "completed" if four_pillars.get("status") != "invalid_non_finite_input" else "failed",
         "vintage_id": bundle["resolved_vintage"],
-        "data_snapshot_sha256": bundle["data_snapshot_sha256"],
+        "data_snapshot_sha256": run_data_snapshot_sha256,
         "code_version": resolved_code_version,
         "cost_schedule_version": costs.version,
         "no_pretraining_contamination": bool(no_pretraining_contamination),
@@ -1609,6 +2831,9 @@ def _execute_backtest_window(
         "summary": summary,
         "equity_curve": equity_curve,
         "trades": trades,
+        "regime_history": regime_history if is_multi_sleeve else None,
+        "sleeve_weights_history": sleeve_weights_history if is_multi_sleeve else None,
+        "sleeve_attribution": sleeve_attribution,
         "created_at": datetime.now(timezone.utc),
     }
 
@@ -1655,13 +2880,13 @@ def run_portfolio_backtest(
     forecast_store: ForecastStore | None = None,
 ) -> dict[str, Any]:
     """Run a single deterministic PIT portfolio backtest and optionally persist to DuckDB."""
-    resolved_db = _resolve_db_path(db_path)
+    resolved_db = _resolve_db_path(db_path if db_path is not None else getattr(db_manager, "db_path", None))
     db_mgr = db_manager or DuckDBManager(db_path=resolved_db, init_schema=bool(persist))
     cov_store = covariate_store
     if cov_store is None and Path(resolved_db).exists():
         cov_store = CovariateStore(resolved_db)
     f_store = forecast_store
-    if f_store is None and spec.signal_source == "foundation_model" and Path(resolved_db).exists():
+    if f_store is None and _needs_forecast_store(spec) and Path(resolved_db).exists():
         f_store = ForecastStore(resolved_db, read_only=True)
 
     return _execute_backtest_window(
@@ -1765,12 +2990,12 @@ def run_walk_forward_backtest(
         purge_sessions=eff_purge,
     )
 
-    resolved_db = _resolve_db_path(db_path)
+    resolved_db = _resolve_db_path(db_path if db_path is not None else getattr(db_manager, "db_path", None))
     db_mgr = db_manager or DuckDBManager(db_path=resolved_db, init_schema=bool(persist))
     cov_store = covariate_store or (CovariateStore(resolved_db) if Path(resolved_db).exists() else None)
     f_store = forecast_store or (
         ForecastStore(resolved_db, read_only=True)
-        if base_spec.signal_source == "foundation_model" and Path(resolved_db).exists()
+        if _needs_forecast_store(base_spec) and Path(resolved_db).exists()
         else None
     )
 
@@ -1783,6 +3008,8 @@ def run_walk_forward_backtest(
         end_d,
         db_mgr,
         extra_lookback_days=max(max_cov, max_mom) * 3,
+        covariate_store=cov_store,
+        forecast_store=f_store,
     )
     session_strs = [d.isoformat() for d in bundle["sessions"]]
     folds = walk_forward_windows(
@@ -2093,17 +3320,26 @@ def run_parameter_stability_grid(
     end_d = _parse_date(end_date, "end_date")
     candidates = [replace(base_spec, **dict(p)) for p in param_grid]
 
-    resolved_db = _resolve_db_path(db_path)
+    resolved_db = _resolve_db_path(db_path if db_path is not None else getattr(db_manager, "db_path", None))
     db_mgr = db_manager or DuckDBManager(db_path=resolved_db, init_schema=bool(persist))
     cov_store = covariate_store or (CovariateStore(resolved_db) if Path(resolved_db).exists() else None)
     f_store = forecast_store or (
         ForecastStore(resolved_db, read_only=True)
-        if base_spec.signal_source == "foundation_model" and Path(resolved_db).exists()
+        if _needs_forecast_store(base_spec) and Path(resolved_db).exists()
         else None
     )
 
     extra_lb = max(max(c.cov_lookback_days, c.momentum_lookback_days) for c in candidates) * 3
-    bundle = _load_market_data_bundle(base_spec, clean_tickers, start_d, end_d, db_mgr, extra_lookback_days=extra_lb)
+    bundle = _load_market_data_bundle(
+        base_spec,
+        clean_tickers,
+        start_d,
+        end_d,
+        db_mgr,
+        extra_lookback_days=extra_lb,
+        covariate_store=cov_store,
+        forecast_store=f_store,
+    )
     parent_id = _validate_run_id(run_id, "grid")
     resolved_sweep_id = sweep_id or f"sweep_{parent_id}"
     resolved_code_version = _get_code_version()
@@ -2261,16 +3497,24 @@ def run_capacity_sweep(
     clean_tickers = list(dict.fromkeys(str(t).strip().upper() for t in tickers if str(t).strip()))
     start_d = _parse_date(start_date, "start_date")
     end_d = _parse_date(end_date, "end_date")
-    resolved_db = _resolve_db_path(db_path)
+    resolved_db = _resolve_db_path(db_path if db_path is not None else getattr(db_manager, "db_path", None))
     db_mgr = db_manager or DuckDBManager(db_path=resolved_db, init_schema=bool(persist))
     cov_store = covariate_store or (CovariateStore(resolved_db) if Path(resolved_db).exists() else None)
     f_store = forecast_store or (
         ForecastStore(resolved_db, read_only=True)
-        if spec.signal_source == "foundation_model" and Path(resolved_db).exists()
+        if _needs_forecast_store(spec) and Path(resolved_db).exists()
         else None
     )
 
-    bundle = _load_market_data_bundle(spec, clean_tickers, start_d, end_d, db_mgr)
+    bundle = _load_market_data_bundle(
+        spec,
+        clean_tickers,
+        start_d,
+        end_d,
+        db_mgr,
+        covariate_store=cov_store,
+        forecast_store=f_store,
+    )
     parent_id = _validate_run_id(run_id, "cap")
     resolved_sweep_id = sweep_id or f"cap_sweep_{parent_id}"
     resolved_code_version = _get_code_version()
@@ -2403,13 +3647,22 @@ def run_arena_comparison(
     clean_tickers = list(dict.fromkeys(str(t).strip().upper() for t in tickers if str(t).strip()))
     start_d = _parse_date(start_date, "start_date")
     end_d = _parse_date(end_date, "end_date")
-    resolved_db = _resolve_db_path(db_path)
+    resolved_db = _resolve_db_path(db_path if db_path is not None else getattr(db_manager, "db_path", None))
     db_mgr = db_manager or DuckDBManager(db_path=resolved_db, init_schema=bool(persist))
     cov_store = covariate_store or (CovariateStore(resolved_db) if Path(resolved_db).exists() else None)
     f_store = forecast_store or (ForecastStore(resolved_db, read_only=True) if Path(resolved_db).exists() else None)
 
     extra_lb = max(max(s.cov_lookback_days, s.momentum_lookback_days) for s in specs) * 3
-    bundle = _load_market_data_bundle(base_spec, clean_tickers, start_d, end_d, db_mgr, extra_lookback_days=extra_lb)
+    bundle = _load_market_data_bundle(
+        base_spec,
+        clean_tickers,
+        start_d,
+        end_d,
+        db_mgr,
+        extra_lookback_days=extra_lb,
+        covariate_store=cov_store,
+        forecast_store=f_store,
+    )
     common_sessions = bundle["sessions"]
     common_start = common_sessions[0].isoformat() if common_sessions else start_d.isoformat()
     common_end = common_sessions[-1].isoformat() if common_sessions else end_d.isoformat()

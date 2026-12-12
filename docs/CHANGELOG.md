@@ -6,6 +6,22 @@
 
 ---
 
+## 2026-12-12 (v2.7.5 — Multi-Sleeve Alpha 框架與 PIT Regime 動態配置器)
+
+### 變更項目
+- **Multi-Sleeve 合約、PIT Regime 判定與滾動樣本外配置器 (`backtest/regime_allocator.py`, `backtest/signal_engine.py`)**：
+  - 建立 `AlphaSleeveSpec`、`RegimeAllocatorSpec` 與 `SleeveSignalResult`（含顯式 `to_dict()` / `from_dict()` 往返與既有 `StrategySpec.config_sha256` 黃金雜湊向後相容），支援 `momentum`、`ma_pullback`（季線支撐）、`low_vol`、`institutional_flow`、`fundamental_pit` 與 `foundation_model` 袖套及修訂截止日污染檢查。
+  - 實作 `classify_pit_regime()`（拒絕缺漏 `available_at` 或 naive 時間戳，依 `credit_stress > high_vol_stress > insufficient_macro_data > choppy_neutral > bull_low_vol` fail-safe 優先序判定曝險上限）與 `allocate_sleeve_weights()`（嚴格 `s + H <= t` 交易日結算邊界、average-rank RankIC、water-filling 盒約束單純形投影與 EMA 權重平滑），於 `multi_sleeve` 模式取代舊 `use_macro_regime_gate` 避免重複降倉。
+- **DuckDB 安全升級、全持倉降倉與模擬盤 EMA 同源閉環 (`data/duckdb_manager.py`, `backtest/rebalance_core.py`, `backtest/portfolio_backtest.py`, `backtest/paper_rebalancer.py`, `scripts/run_portfolio_backtest.py`)**：
+  - 於跨行程寫鎖下為 `backtest_runs` 新增 `regime_history_json`、`sleeve_weights_history_json`、`sleeve_attribution_json` 並建立 `paper_sleeve_signal_history` 與 `paper_allocator_state` 表，更新顯式欄位名寫入及 `allow_nan=False` 驗證，擴充 `data_snapshot_sha256` 覆蓋完整消耗輸入與 CLI `--sleeves-json` / `--regime-config-json` 參數。
+  - 更新 `rebalance_core.py` 支援宏觀降倉／零曝險跨全持倉（含非調倉日與協方差宇宙外標的）清算並揭露 `unliquidated_halted_weight`；模擬盤改以 `StrategySpec.from_dict()` 驗算綁定並透過 `paper_allocator_state` 防護同日重試重複套用 EMA。
+  - 回測輸出 Gross / Cost Drag / Top-Bottom 持股與袖套歸因、以及以 `regime(t-1)` 對齊且計算單段落內回撤與 `N < 20` 防護之 `by_regime` 矩陣，並新增 `test/test_multi_sleeve_backtest.py` 整合測試與更新 `backtest/README.md` 文件。
+
+### 重要限制揭露
+- 舊版 28 欄 `backtest_runs` DuckDB 在開啟 `DuckDBManager(..., init_schema=True)` 時會自動冪等升級至 31 欄，歷史列的新 JSON 欄位保持 `NULL`；只讀探針若偵測缺少新表或新欄位將回傳未就緒，需先執行一次具寫入權限之架構檢查。
+
+---
+
 ## 2026-12-12 (v2.7.4 — 確立機構級量化基金平台憲章與均線策略專業正名)
 
 ### 變更項目

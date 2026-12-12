@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import pytest
 
+from backtest.regime_allocator import AlphaSleeveSpec, RegimeAllocatorSpec, SleeveSignalResult
 from backtest.signal_engine import (
     StrategySpec,
     _filter_bars_pit,
@@ -27,6 +28,7 @@ from backtest.signal_engine import (
     compute_canonical_sha256,
     generate_factor_signals,
     generate_foundation_signals,
+    generate_multi_sleeve_signals,
     generate_signals,
     is_pretraining_contaminated,
     market_decision_timestamp,
@@ -944,3 +946,428 @@ def test_signal_engine_pit_hardening_vintage_naive_dedup_staleness_and_foundatio
         assert fm_sigs == {}
         assert fm_meta["pit_rejected_count"] == 1
         assert market_session_close(date(2026, 1, 5), "US").hour == 16
+
+
+# ---------------------------------------------------------------------------
+# 6. Multi-Sleeve StrategySpec Hashing, Round-Trip & Signal Blending
+# ---------------------------------------------------------------------------
+
+
+def test_strategy_spec_golden_hash_and_from_dict_roundtrip():
+    import json
+
+    legacy = StrategySpec()
+    assert legacy.config_sha256 == "7b612fff029ebb3715045263c975ce7a0a96060f28b84dba3792c128e6474c5d"
+    legacy_dict = legacy.to_dict()
+    assert "sleeves" not in legacy_dict
+    assert "regime_allocator" not in legacy_dict
+    assert StrategySpec.from_dict({}) == legacy
+    assert StrategySpec.from_dict(legacy_dict) == legacy
+    assert StrategySpec.from_dict(legacy_dict).config_sha256 == legacy.config_sha256
+
+    legacy_fm = StrategySpec(
+        strategy_name="fm_legacy",
+        market="US",
+        currency="USD",
+        signal_source="foundation_model",
+        model_name="moirai",
+        model_weight_cutoff_date="2025-06-30",
+    )
+    fm_dict = legacy_fm.to_dict()
+    assert "sleeves" not in fm_dict
+    assert "regime_allocator" not in fm_dict
+    assert fm_dict["model_weight_cutoff_date"] == "2025-06-30"
+    assert StrategySpec.from_dict(fm_dict) == legacy_fm
+
+    # Unknown keys rejected
+    with pytest.raises(ValueError, match="unknown StrategySpec keys"):
+        StrategySpec.from_dict({**legacy_dict, "unexpected_field": 1})
+
+    # Non-multi_sleeve rejects sleeves or regime_allocator
+    s_mom = AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.5)
+    with pytest.raises(ValueError, match="sleeves must be None"):
+        StrategySpec(signal_source="factor_composite", sleeves=(s_mom,))
+    with pytest.raises(ValueError, match="regime_allocator must be None"):
+        StrategySpec(signal_source="factor_composite", regime_allocator=RegimeAllocatorSpec())
+
+    # Multi-sleeve validation guards
+    with pytest.raises(ValueError, match="non-empty"):
+        StrategySpec(signal_source="multi_sleeve", sleeves=())
+    with pytest.raises(ValueError, match="duplicate sleeve_id"):
+        StrategySpec(signal_source="multi_sleeve", sleeves=[s_mom, s_mom])
+    with pytest.raises(ValueError, match="infeasible sleeve weight bounds"):
+        StrategySpec(
+            signal_source="multi_sleeve",
+            sleeves=[
+                AlphaSleeveSpec(sleeve_id="a", sleeve_type="momentum", max_weight=0.4),
+                AlphaSleeveSpec(sleeve_id="b", sleeve_type="low_vol", max_weight=0.4),
+            ],
+        )
+    with pytest.raises(ValueError, match="infeasible regime_allocator sleeve weight bounds"):
+        StrategySpec(
+            signal_source="multi_sleeve",
+            sleeves=[
+                AlphaSleeveSpec(sleeve_id="a", sleeve_type="momentum"),
+                AlphaSleeveSpec(sleeve_id="b", sleeve_type="low_vol"),
+            ],
+            regime_allocator=RegimeAllocatorSpec(max_sleeve_weight=0.4),
+        )
+
+    # Multi-sleeve coercion from list[dict], default regime_allocator, and lossless round-trip
+    ms_spec = StrategySpec(
+        strategy_name="ms_us_v1",
+        market="US",
+        currency="USD",
+        signal_source="multi_sleeve",
+        sleeves=[
+            {"sleeve_id": "mom_20", "sleeve_type": "momentum", "base_weight": 0.4},
+            {"sleeve_id": "pb_20", "sleeve_type": "ma_pullback", "base_weight": 0.3},
+            {
+                "sleeve_id": "moirai_v2",
+                "sleeve_type": "foundation_model",
+                "base_weight": 0.3,
+                "model_name": "moirai",
+                "model_revision": "r1",
+                "model_revision_cutoffs": {"moirai@r1": "2025-12-31"},
+            },
+        ],
+    )
+    assert isinstance(ms_spec.sleeves, tuple)
+    assert all(isinstance(s, AlphaSleeveSpec) for s in ms_spec.sleeves)
+    assert isinstance(ms_spec.regime_allocator, RegimeAllocatorSpec)
+
+    ms_dict = ms_spec.to_dict()
+    assert "neutralization_mode" not in ms_dict["sleeves"][0]
+    json.dumps(ms_dict, allow_nan=False)
+    restored = StrategySpec.from_dict(ms_dict)
+    assert restored == ms_spec
+    assert restored.config_sha256 == ms_spec.config_sha256
+    assert compute_canonical_sha256(ms_spec) == ms_spec.config_sha256
+
+
+def test_multi_sleeve_generate_signals_no_double_scaling_and_revision_cutoff():
+    import json
+
+    tickers = ["AAPL", "MSFT", "NVDA", "GOOG", "META", "AMZN"]
+    start_d = date(2025, 11, 1)
+    n_days = 75
+    sess_d = start_d + timedelta(days=n_days - 1)  # 2026-01-14
+
+    bars_by_ticker: dict[str, list[dict]] = {}
+    for idx, tk in enumerate(tickers):
+        tk_bars = []
+        for i in range(n_days):
+            d = start_d + timedelta(days=i)
+            # Differentiated trend & pullback trajectories across tickers
+            px = 100.0 + (idx + 1) * (i * 0.4) - (3.0 if (i >= n_days - 2 and idx % 2 == 0) else 0.0)
+            tk_bars.append(_build_us_bar(tk, d, px))
+        bars_by_ticker[tk] = tk_bars
+
+    benchmark_bars = [_build_us_bar("SPY", start_d + timedelta(days=i), 400.0 + i * 0.5) for i in range(n_days)]
+
+    def _macro_obs(vix_last: float, ratio_last: float) -> dict[str, list[dict]]:
+        vix_rows = []
+        ratio_rows = []
+        ust_rows = []
+        for i in range(n_days):
+            d = start_d + timedelta(days=i)
+            avail = _us_avail(d)
+            vix_val = vix_last if i == n_days - 1 else 15.0
+            ratio_val = ratio_last if i == n_days - 1 else 1.00
+            vix_rows.append({"observation_date": d, "value": vix_val, "available_at": avail, "ingested_at": avail, "revision": "r1"})
+            ratio_rows.append({"observation_date": d, "value": ratio_val, "available_at": avail, "ingested_at": avail, "revision": "r1"})
+            ust_rows.append({"observation_date": d, "value": 0.4, "available_at": avail, "ingested_at": avail, "revision": "r1"})
+        return {"VIX": vix_rows, "HYG_IEF_PRICE_RATIO": ratio_rows, "UST_10Y_2Y": ust_rows}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = ForecastStore(Path(tmp) / "ms_fc.duckdb")
+        store.record_run({"run_id": "r_ms", "model": "MOIRAI-2", "model_revision": "r1"})
+        issued = _us_avail(sess_d).isoformat()
+        target_d = (sess_d + timedelta(days=1)).isoformat()
+        for idx, tk in enumerate(tickers):
+            store.record_forecast({
+                "forecast_id": f"fc_r1_{tk}",
+                "run_id": "r_ms",
+                "ticker": tk,
+                "market": "US",
+                "model_name": "MOIRAI-2",
+                "model_revision": "r1",
+                "issued_at": issued,
+                "created_at": issued,
+                "last_complete_bar": sess_d.isoformat(),
+                "target_date": target_d,
+                "horizon": 1,
+                "current_price": 100.0,
+                "predicted_price": 100.5 + idx * 0.2,
+            })
+            store.record_forecast({
+                "forecast_id": f"fc_unk_{tk}",
+                "run_id": "r_ms",
+                "ticker": tk,
+                "market": "US",
+                "model_name": "MOIRAI-2",
+                "model_revision": "r_unknown",
+                "issued_at": issued,
+                "created_at": issued,
+                "last_complete_bar": sess_d.isoformat(),
+                "target_date": target_d,
+                "horizon": 1,
+                "current_price": 100.0,
+                "predicted_price": 108.0,
+            })
+
+        sleeves = (
+            AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.4),
+            AlphaSleeveSpec(sleeve_id="pb", sleeve_type="ma_pullback", base_weight=0.3),
+            AlphaSleeveSpec(
+                sleeve_id="moirai",
+                sleeve_type="foundation_model",
+                base_weight=0.3,
+                model_name="moirai",
+                model_revision="r1",
+                model_revision_cutoffs={"moirai@r1": "2025-12-31"},
+            ),
+        )
+        # Keep legacy use_macro_regime_gate=True to prove regime_allocator supersedes it without double scaling
+        spec = StrategySpec(
+            strategy_name="ms_combo",
+            market="US",
+            currency="USD",
+            signal_source="multi_sleeve",
+            use_macro_regime_gate=True,
+            use_black_swan_filter=False,
+            sleeves=sleeves,
+            regime_allocator=RegimeAllocatorSpec(mode="regime_ic_hybrid"),
+        )
+
+        # 1. Bull low vol -> exposure 1.0, all 3 sleeves active
+        sigs, bs, macro_exp, meta = generate_signals(
+            spec,
+            sess_d,
+            tickers,
+            bars_by_ticker=bars_by_ticker,
+            benchmark_bars=benchmark_bars,
+            macro_observations=_macro_obs(15.0, 1.00),
+            forecast_store=store,
+        )
+        assert bs == set()
+        assert macro_exp == pytest.approx(1.0)
+        assert meta["effective_max_total_weight"] == pytest.approx(1.0)
+        assert meta["regime_info"]["regime_id"] == "bull_low_vol"
+        assert meta["macro_gate"]["superseded_by"] == "regime_allocator"
+        assert meta["no_pretraining_contamination"] is True
+        assert meta["no_lookahead_verified"] is True
+        assert set(meta["sleeve_results"].keys()) == {"mom", "pb", "moirai"}
+        for sid, sdict in meta["sleeve_results"].items():
+            reconstructed = SleeveSignalResult.from_dict(sdict)
+            assert reconstructed.sleeve_id == sid
+            assert reconstructed.is_contaminated is False
+        assert sum(meta["sleeve_weights"].values()) == pytest.approx(1.0)
+        assert set(sigs.keys()) == set(tickers)
+        for tk in tickers:
+            expected_mu = sum(
+                meta["sleeve_weights"][sid] * meta["sleeve_results"][sid]["mu_daily"][tk]
+                for sid in ("mom", "pb", "moirai")
+            )
+            assert sigs[tk]["mu_daily"] == pytest.approx(expected_mu)
+
+        # 2. Credit stress (VIX=26 >= 22 AND HYG_IEF=0.85 < MA20):
+        #    Legacy macro gate would yield 0.25; double-scaling would yield 0.35 * 0.25 = 0.0875.
+        #    Regime allocator MUST yield exact 0.35 without double scaling!
+        _, _, exp_credit, meta_credit = generate_signals(
+            spec,
+            sess_d,
+            tickers,
+            bars_by_ticker=bars_by_ticker,
+            benchmark_bars=benchmark_bars,
+            macro_observations=_macro_obs(26.0, 0.85),
+            forecast_store=store,
+        )
+        assert meta_credit["regime_info"]["regime_id"] == "credit_stress"
+        assert exp_credit == pytest.approx(0.35)
+        assert meta_credit["effective_max_total_weight"] == pytest.approx(0.35)
+
+        # 3. High vol stress (VIX=26 >= 25, HYG_IEF healthy): MUST yield exact 0.50 (not 0.25)
+        _, _, exp_hvol, meta_hvol = generate_signals(
+            spec,
+            sess_d,
+            tickers,
+            bars_by_ticker=bars_by_ticker,
+            benchmark_bars=benchmark_bars,
+            macro_observations=_macro_obs(26.0, 1.05),
+            forecast_store=store,
+        )
+        assert meta_hvol["regime_info"]["regime_id"] == "high_vol_stress"
+        assert exp_hvol == pytest.approx(0.50)
+
+        # 4. Unknown model_revision -> marked contaminated, zeroed & reweighted to clean sleeves
+        sleeves_unk = (
+            sleeves[0],
+            sleeves[1],
+            AlphaSleeveSpec(
+                sleeve_id="moirai",
+                sleeve_type="foundation_model",
+                base_weight=0.3,
+                model_name="moirai",
+                model_revision="r_unknown",
+                model_revision_cutoffs={"moirai@r1": "2025-12-31"},
+            ),
+        )
+        spec_unk = StrategySpec(
+            strategy_name="ms_unk",
+            market="US",
+            currency="USD",
+            signal_source="multi_sleeve",
+            use_black_swan_filter=False,
+            sleeves=sleeves_unk,
+            regime_allocator=RegimeAllocatorSpec(contaminated_sleeve_policy="zero_and_reweight"),
+        )
+        _, _, _, meta_unk = generate_signals(
+            spec_unk,
+            sess_d,
+            tickers,
+            bars_by_ticker=bars_by_ticker,
+            benchmark_bars=benchmark_bars,
+            macro_observations=_macro_obs(15.0, 1.00),
+            forecast_store=store,
+        )
+        assert meta_unk["sleeve_results"]["moirai"]["is_contaminated"] is True
+        assert meta_unk["sleeve_weights"]["moirai"] == 0.0
+        assert meta_unk["sleeve_weights"]["mom"] + meta_unk["sleeve_weights"]["pb"] == pytest.approx(1.0)
+        assert meta_unk["no_pretraining_contamination"] is True
+        assert meta_unk["pretraining_contaminated"] is True
+
+        # 5. allow_with_flag marks no_pretraining_contamination=False when contaminated sleeve contributes
+        spec_allow = StrategySpec(
+            strategy_name="ms_allow",
+            market="US",
+            currency="USD",
+            signal_source="multi_sleeve",
+            use_black_swan_filter=False,
+            sleeves=sleeves_unk,
+            regime_allocator=RegimeAllocatorSpec(contaminated_sleeve_policy="allow_with_flag"),
+        )
+        _, _, _, meta_allow = generate_signals(
+            spec_allow,
+            sess_d,
+            tickers,
+            bars_by_ticker=bars_by_ticker,
+            benchmark_bars=benchmark_bars,
+            macro_observations=_macro_obs(15.0, 1.00),
+            forecast_store=store,
+        )
+        assert meta_allow["sleeve_weights"]["moirai"] > 0.0
+        assert meta_allow["no_pretraining_contamination"] is False
+        json.dumps(meta_allow, allow_nan=False)
+
+
+def test_multi_sleeve_all_tw_factor_sleeves_and_oos_allocator_kwargs():
+    tw_tickers = ["2330.TW", "2317.TW", "2454.TW", "2308.TW", "2881.TW", "2882.TW"]
+    start_d = date(2025, 11, 1)
+    n_days = 75
+    sess_d = start_d + timedelta(days=n_days - 1)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = os.path.join(tmp, "tw_ms.duckdb")
+        DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(db_path)
+        try:
+            db = DuckDBManager(db_path=db_path)
+            cov = CovariateStore(db_path)
+            bars = []
+            inst_rows = []
+            for idx, tk in enumerate(tw_tickers):
+                for i in range(n_days):
+                    d = start_d + timedelta(days=i)
+                    px = 100.0 + (idx + 1) * (i * 0.3)
+                    bars.append(_build_tw_bar(tk, d, px))
+                    inst_rows.append({
+                        "date": d.isoformat(),
+                        "ticker": tk,
+                        "raw_code": tk.split(".")[0],
+                        "name": tk,
+                        "foreign_net": 100 * (idx + 1),
+                        "trust_net": 10,
+                        "dealer_net": 5,
+                        "total_net": 115 * (idx + 1),
+                        "foreign_ratio": 0.5,
+                        "total_shares": 1_000_000_000,
+                        "foreign_shares": 500_000_000,
+                        "market": "TW",
+                        "created_at": _tw_avail(d).isoformat(),
+                    })
+            for i in range(n_days):
+                d = start_d + timedelta(days=i)
+                bars.append(_build_tw_bar("0050.TW", d, 150.0 + i * 0.2))
+            db.append_backtest_daily_bars(bars)
+
+            with db._get_connection(read_only=False) as con:
+                for r in inst_rows:
+                    con.execute(
+                        """INSERT INTO tw_institutional_daily
+                           (date, ticker, raw_code, name, foreign_net, trust_net, dealer_net, total_net,
+                            foreign_ratio, total_shares, foreign_shares, market, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            r["date"], r["ticker"], r["raw_code"], r["name"],
+                            r["foreign_net"], r["trust_net"], r["dealer_net"], r["total_net"],
+                            r["foreign_ratio"], r["total_shares"], r["foreign_shares"], r["market"], r["created_at"],
+                        ],
+                    )
+                mops_revs = [
+                    build_mops_revenue_pit_row(
+                        tk, "2025-12", 1000.0 * (idx + 1), 5.0 * (idx + 1),
+                        date(2026, 1, 8), _tw_avail(date(2026, 1, 9)),
+                    )
+                    for idx, tk in enumerate(tw_tickers)
+                ]
+                upsert_mops_revenue(con, mops_revs)
+
+            obs = []
+            for i in range(n_days):
+                d = start_d + timedelta(days=i)
+                avail = _us_avail(d)
+                obs.append(Observation("VIX", d, 15.0, "Yahoo", "index_points", avail, avail, "r1", ingested_at=avail))
+                obs.append(Observation("HYG_IEF_PRICE_RATIO", d, 1.0, "derived", "ratio", avail, avail, "r1", ingested_at=avail))
+            cov.upsert_observations(obs)
+
+            spec = StrategySpec(
+                strategy_name="tw_ms_5factor",
+                market="TW",
+                currency="TWD",
+                signal_source="multi_sleeve",
+                pit_mode="live_pit",
+                use_black_swan_filter=False,
+                sleeves=(
+                    AlphaSleeveSpec(sleeve_id="mom", sleeve_type="momentum", base_weight=0.2, eval_horizon=5),
+                    AlphaSleeveSpec(sleeve_id="pb", sleeve_type="ma_pullback", base_weight=0.2, eval_horizon=5),
+                    AlphaSleeveSpec(sleeve_id="lv", sleeve_type="low_vol", base_weight=0.2, eval_horizon=5),
+                    AlphaSleeveSpec(sleeve_id="inst", sleeve_type="institutional_flow", base_weight=0.2, eval_horizon=5),
+                    AlphaSleeveSpec(sleeve_id="fund", sleeve_type="fundamental_pit", base_weight=0.2, eval_horizon=5),
+                ),
+                regime_allocator=RegimeAllocatorSpec(mode="regime_ic_hybrid", min_settled_sessions=5),
+            )
+            ic_hist = {
+                "mom": [(i, 0.25, False) for i in range(10)],
+                "pb": [(i, 0.01, False) for i in range(10)],
+                "lv": [(i, 0.01, False) for i in range(10)],
+                "inst": [(i, 0.01, False) for i in range(10)],
+                "fund": [(i, 0.01, False) for i in range(10)],
+            }
+            sigs, _, exp, meta = generate_multi_sleeve_signals(
+                spec,
+                sess_d,
+                tw_tickers,
+                db_manager=db,
+                covariate_store=cov,
+                session_index=20,
+                settled_sleeve_ic_history=ic_hist,
+                prev_sleeve_weights={"mom": 0.2, "pb": 0.2, "lv": 0.2, "inst": 0.2, "fund": 0.2},
+            )
+            assert len(sigs) == len(tw_tickers)
+            assert exp == pytest.approx(1.0)
+            assert meta["allocator_result"]["allocator_mode_active"] == "regime_ic_hybrid"
+            assert meta["sleeve_weights"]["mom"] > 0.2
+            for sid in ("mom", "pb", "lv", "inst", "fund"):
+                assert meta["sleeve_results"][sid]["coverage_ratio"] == pytest.approx(1.0)
+        finally:
+            DuckDBManager._SCHEMA_INITIALIZED_PATHS.discard(db_path)

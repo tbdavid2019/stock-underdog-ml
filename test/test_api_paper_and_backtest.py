@@ -189,7 +189,15 @@ class TestPaperAndBacktestApi(unittest.TestCase):
             trades_tw = [{"order_id": "bt_1", "ticker": "2330.TW", "side": "buy", "quantity": 1000}]
             con.execute(
                 """
-                INSERT INTO backtest_runs VALUES (
+                INSERT INTO backtest_runs (
+                    run_id, parent_run_id, sweep_id, fold_id, trial_id,
+                    market, currency, strategy_name, run_type, report_tier,
+                    status, vintage_id, data_snapshot_sha256, code_version, cost_schedule_version,
+                    no_pretraining_contamination, no_oos_parameter_selection, no_survivorship_bias, no_lookahead_verified,
+                    trials_tested, capacity_basis, risk_free_basis, config_sha256,
+                    config_json, summary_json, equity_curve_json, trades_json,
+                    created_at
+                ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
@@ -226,7 +234,15 @@ class TestPaperAndBacktestApi(unittest.TestCase):
             )
             con.execute(
                 """
-                INSERT INTO backtest_runs VALUES (
+                INSERT INTO backtest_runs (
+                    run_id, parent_run_id, sweep_id, fold_id, trial_id,
+                    market, currency, strategy_name, run_type, report_tier,
+                    status, vintage_id, data_snapshot_sha256, code_version, cost_schedule_version,
+                    no_pretraining_contamination, no_oos_parameter_selection, no_survivorship_bias, no_lookahead_verified,
+                    trials_tested, capacity_basis, risk_free_basis, config_sha256,
+                    config_json, summary_json, equity_curve_json, trades_json,
+                    created_at
+                ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,

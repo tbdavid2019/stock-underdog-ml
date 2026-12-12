@@ -52,7 +52,8 @@
 - `risk_xray.py` - **組合風險 X 光 (Wave 2)**：純收盤價矩陣計算，支援雙口徑波動率（全組合含現金稀釋 vs 風險槽正規化）、支援負對沖（`PCV < 0`）之歐拉波動貢獻拆解、階梯式 95%/99% VaR/CVaR 與除權息異常跳空守衛。
 - `statistical_validation.py` - **統計顯著性檢定 (Wave 2)**：Rademacher 符號翻轉檢定（`p_value_return`）、交易順序置換最大回撤檢定（`p_value_max_drawdown`）、Circular Block Bootstrap 年化 Sharpe 95% 信賴區間與零變異守衛。
 - `turnover_optimizer.py` - **非對稱換手率優化器 (Wave 2)**：純 NumPy ADMM 算法，支援台股賣方 0.3% 證交稅（`gamma_sell > gamma_buy`）、Dykstra 凸多面體約束投影與確定性可行裁剪。
-- `portfolio_backtest.py` - **多資產 PIT 投組回測引擎**：整合雙軌價格口徑（`raw_*` 撮合/帳本/現金股息單計 + `adj_*` 訊號/ATR/含息總報酬基準）、四重出場與強制零約束優化、Purged + Embargoed Walk-Forward、參數網格多重檢定校正（Bonferroni / BH-FDR）、多資金容量壓力掃描與基礎模型同台比較。
+- `portfolio_backtest.py` - **多資產 PIT 投組回測引擎**：整合雙軌價格口徑（`raw_*` 撮合/帳本/現金股息單計 + `adj_*` 訊號/ATR/含息總報酬基準）、四重出場與強制零約束優化、Purged + Embargoed Walk-Forward、參數網格多重檢定校正（Bonferroni / BH-FDR）、多資金容量壓力掃描、基礎模型同台比較與 Multi-Sleeve 歸因／分 Regime 統計。
+- `regime_allocator.py` - **Multi-Sleeve 與 PIT Regime 動態配置器**：實作 `AlphaSleeveSpec`、`RegimeAllocatorSpec`、`classify_pit_regime()`（五層 fail-safe 優先序）、`allocate_sleeve_weights()`（`s + H <= t` 結算邊界、RankIC Softmax 與單純形盒約束投影）及 `compute_regime_performance_breakdown()`。
 - `rebalance_core.py` - **共用調倉與風控執行核心**：投組回測與模擬盤共用同源 `plan_rebalance_session` 與 `execute_planned_rebalance`。
 - `metrics.py` - **量化投組審核四大支柱**：Newey-West HAC CAPM Alpha、統一超額報酬口徑 Sharpe / Sortino / Circular Block Bootstrap 95% CI、非負回撤與 Calmar、多重檢定校正。
 - `run_backtest.sh` - 自動化執行腳本（用於 cron）
@@ -223,6 +224,40 @@ python scripts/run_portfolio_backtest.py --mode arena_compare --market US --star
    - `no_survivorship_bias`：免費現存名單回測預設為 `false`，報告誠實標記為 `report_tier: "exploratory_survivorship_biased_replay"` 並揭露 `universe_snapshot_date`；若輸入含 `delisted_date` 與 `delist_return`，於下市日以 `last_raw_close * (1 + delist_return)` 現金結算殘倉。
    - `no_lookahead_verified`：所有行情、總經利率（`percent / 100 / 252`）、SEC EDGAR / MOPS 與 `forecast_records` 皆嚴格限制 `<= decision_at(t-1)`。
 3. **嚴格 JSON 與確定性雜湊**：所有寫入 `backtest_runs` / `backtest_run_segments` 之資料皆通過 `allow_nan=False` 驗證，並持久化 `config_sha256` 與 `data_snapshot_sha256` 以確保位元級可重現性。
+
+---
+
+## 🧩 Multi-Sleeve 與 PIT Regime 動態配置器 (`regime_allocator.py`)
+
+`backtest/regime_allocator.py`、`backtest/signal_engine.py`（`signal_source="multi_sleeve"`）、`backtest/portfolio_backtest.py` 與 `backtest/paper_rebalancer.py` 提供多策略 Alpha 袖套整合與無前視市場 Regime 動態配權閉環。
+
+### CLI 執行範例
+
+```bash
+# 使用 --sleeves-json 與 --regime-config-json 執行多袖套回測（支援內嵌 JSON 或 @path/to/file.json）
+python scripts/run_portfolio_backtest.py \
+  --mode single --market US --start 2024-01-02 --end 2026-06-30 \
+  --cash 1000000 --benchmark SPY --capacity-mode adv_proxy \
+  --tickers AAPL MSFT NVDA AMZN GOOGL \
+  --sleeves-json '[{"sleeve_id":"mom_20","sleeve_type":"momentum","base_weight":0.4,"eval_horizon":5},{"sleeve_id":"pb_20","sleeve_type":"ma_pullback","base_weight":0.35,"eval_horizon":5},{"sleeve_id":"lv_20","sleeve_type":"low_vol","base_weight":0.25,"eval_horizon":5}]' \
+  --regime-config-json '{"mode":"regime_ic_hybrid","rolling_window_sessions":60,"min_settled_sessions":20,"weight_smoothing_alpha":0.30}'
+```
+
+傳入 `--sleeves-json` 或 `--regime-config-json` 時，CLI 會自動將 `--signal-source` 設為 `multi_sleeve`；於該模式下，`regime_allocator` 取代舊版 `use_macro_regime_gate` 規則以避免重複降倉。
+
+### PIT Regime 判定優先序與交易日結算邊界
+
+1. **嚴格 PIT 總經與基準過濾 (`classify_pit_regime`)**：僅採納具明確時區且 `available_at <= decision_at`（`live_pit` 另須 `ingested_at <= decision_at`）之觀測值，並依下列 fail-safe 優先序決定市場 Regime 與總曝險上限（`exposure_cap`）：
+   - `credit_stress`（預設曝險 `0.35`）：`HYG_IEF_PRICE_RATIO < MA(hyg_ief_ma_window)` 且 `VIX >= vix_credit_threshold`
+   - `high_vol_stress`（預設曝險 `0.50`）：`VIX >= vix_stress_threshold`
+   - `insufficient_macro_data`（預設曝險 `0.50`）：`VIX`、`HYG_IEF_PRICE_RATIO` MA 或基準指數 MA 任一缺值時立即降級，絕不靜默放寬曝險
+   - `choppy_neutral`（預設曝險 `0.75`）：基準 `adj_close < MA(benchmark_ma_window)` 或 `UST_10Y_2Y < 0`
+   - `bull_low_vol`（預設曝險 `1.00`）：所有必要總經與趨勢指標完整且健康
+   - 當總曝險上限下降（含 `0.0` 清倉）時，調倉核心會跨**全部持倉**（包含非調倉日與協方差宇宙外持倉）執行減倉或清倉，並於停牌／漲跌停鎖死時揭露 `unliquidated_halted_weight`。
+2. **交易日索引結算邊界 (`s + H <= t`)**：在 0-based 交易日索引下，歷史決策日 `s`（於 `s` 日收盤後決策、於 `s + 1` 開盤進場）之 `eval_horizon = H` 袖套訊號，必須滿足 `s + H <= t`（已於 `t` 日前完成結算）方可納入滾動樣本外 Spearman RankIC 與 EMA 權重更新；模擬盤透過 `paper_sleeve_signal_history` 與 `paper_allocator_state`（含 `last_decision_session` 守衛）確保同日重試不重複套用 EMA。
+3. **袖套歸因與分 Regime 績效 (`sleeve_attribution` / `by_regime`)**：
+   - 輸出 `gross_return`、`cost_drag`、`net_return`（`gross_return - cost_drag == net_return`）、`cost_breakdown`、`top_bottom_tickers`（`top_5` / `bottom_5`）與 `sleeve_contributions`（滿足 `sum(sleeve_contributions) + interaction_and_cost_residual == net_return`）。
+   - `by_regime` 嚴格以 `t - 1` 決策日判定之 `regime(t-1)` 對齊 `t` 日報酬，採同 Regime 連續段落內（within-episode）最大回撤；樣本數 `N < 20`（或報酬標準差為零）時，`annualized_return` 與 `excess_sharpe` 一律回傳 `null` 並標註 `insufficient_samples`（或 `zero_variance`）。
 
 ---
 

@@ -30,6 +30,13 @@ import duckdb
 import numpy as np
 
 from backtest.exit_rules import ExitPolicy, apply_exit_policy_to_risk_policy
+from backtest.regime_allocator import (
+    AlphaSleeveSpec,
+    RegimeAllocatorSpec,
+    SleeveSignalResult,
+    allocate_sleeve_weights,
+    classify_pit_regime,
+)
 from backtest.risk import RiskPolicy
 from core.duckdb_lock import DuckDBBusyError
 from core.market_calendar import MarketCalendar
@@ -51,7 +58,7 @@ _MARKET_CLOSE_HOUR: dict[str, tuple[ZoneInfo, int, int]] = {
 }
 _MARKET_DEFAULT_CURRENCY: dict[str, str] = {"TW": "TWD", "US": "USD"}
 _MARKET_DEFAULT_BENCHMARK: dict[str, str] = {"TW": "0050.TW", "US": "SPY"}
-_SUPPORTED_SIGNAL_SOURCES = ("factor_composite", "foundation_model")
+_SUPPORTED_SIGNAL_SOURCES = ("factor_composite", "foundation_model", "multi_sleeve")
 _SUPPORTED_MISSING_POLICIES = ("exclude", "reweight_available")
 _SUPPORTED_PIT_MODES = ("replay_vintage_id", "live_pit")
 _SUPPORTED_CAPACITY_MODES = ("strict_open_volume", "adv_proxy")
@@ -144,6 +151,8 @@ def _normalize_canonical(obj: Any) -> Any:
         return _normalize_canonical(obj.value)
     if isinstance(obj, Path):
         return str(obj)
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return _normalize_canonical(obj.to_dict())
     if is_dataclass(obj) and not isinstance(obj, type):
         return _normalize_canonical(asdict(obj))
     if isinstance(obj, Mapping):
@@ -318,6 +327,10 @@ class StrategySpec:
     pit_mode: str = "replay_vintage_id"
     vintage_id: str | None = None
 
+    # Optional multi-sleeve & PIT regime allocator configuration
+    sleeves: tuple[AlphaSleeveSpec, ...] | None = None
+    regime_allocator: RegimeAllocatorSpec | None = None
+
     def __post_init__(self) -> None:
         if not str(self.strategy_name or "").strip():
             raise ValueError("strategy_name must not be empty")
@@ -438,9 +451,100 @@ class StrategySpec:
                     _parse_date(self.model_weight_cutoff_date, "model_weight_cutoff_date"),
                 )
 
+        if self.sleeves is not None:
+            if not isinstance(self.sleeves, (list, tuple)):
+                raise ValueError("sleeves must be a sequence of AlphaSleeveSpec or mappings")
+            coerced_sleeves: list[AlphaSleeveSpec] = []
+            for item in self.sleeves:
+                if isinstance(item, AlphaSleeveSpec):
+                    coerced_sleeves.append(item)
+                elif isinstance(item, Mapping):
+                    coerced_sleeves.append(AlphaSleeveSpec.from_dict(item))
+                else:
+                    raise ValueError(f"invalid sleeve entry: {item!r}")
+            object.__setattr__(self, "sleeves", tuple(coerced_sleeves))
+
+        if self.regime_allocator is not None:
+            if isinstance(self.regime_allocator, Mapping):
+                object.__setattr__(self, "regime_allocator", RegimeAllocatorSpec.from_dict(self.regime_allocator))
+            elif not isinstance(self.regime_allocator, RegimeAllocatorSpec):
+                raise ValueError(f"invalid regime_allocator: {self.regime_allocator!r}")
+
+        if self.signal_source == "multi_sleeve":
+            if not self.sleeves:
+                raise ValueError("sleeves must be non-empty when signal_source='multi_sleeve'")
+            seen_sleeve_ids: set[str] = set()
+            for sleeve in self.sleeves:
+                if sleeve.sleeve_id in seen_sleeve_ids:
+                    raise ValueError(f"duplicate sleeve_id: {sleeve.sleeve_id!r}")
+                seen_sleeve_ids.add(sleeve.sleeve_id)
+            if self.regime_allocator is None:
+                object.__setattr__(self, "regime_allocator", RegimeAllocatorSpec())
+            alloc_spec = self.regime_allocator
+            sum_min = sum(s.min_weight for s in self.sleeves)
+            sum_max = sum(s.max_weight for s in self.sleeves)
+            if sum_min > 1.0 + 1e-9 or sum_max < 1.0 - 1e-9:
+                raise ValueError(
+                    f"infeasible sleeve weight bounds: sum(min_weight)={sum_min}, sum(max_weight)={sum_max}; "
+                    "require sum(min_weight) <= 1.0 <= sum(max_weight)"
+                )
+            n_sleeves = len(self.sleeves)
+            if (
+                n_sleeves * alloc_spec.min_sleeve_weight > 1.0 + 1e-9
+                or n_sleeves * alloc_spec.max_sleeve_weight < 1.0 - 1e-9
+            ):
+                raise ValueError(
+                    f"infeasible regime_allocator sleeve weight bounds for {n_sleeves} sleeves: "
+                    f"min_sleeve_weight={alloc_spec.min_sleeve_weight}, max_sleeve_weight={alloc_spec.max_sleeve_weight}"
+                )
+        else:
+            if self.sleeves is not None:
+                raise ValueError("sleeves must be None when signal_source != 'multi_sleeve'")
+            if self.regime_allocator is not None:
+                raise ValueError("regime_allocator must be None when signal_source != 'multi_sleeve'")
+
     def to_dict(self) -> dict[str, Any]:
         """Return a deterministic plain dict representation of the full spec."""
-        return _normalize_canonical({f.name: getattr(self, f.name) for f in fields(self)})
+        raw: dict[str, Any] = {}
+        for f in fields(self):
+            if f.name in ("sleeves", "regime_allocator"):
+                continue
+            raw[f.name] = getattr(self, f.name)
+        if self.sleeves is not None:
+            raw["sleeves"] = [s.to_dict() for s in self.sleeves]
+        if self.regime_allocator is not None:
+            raw["regime_allocator"] = self.regime_allocator.to_dict()
+        return _normalize_canonical(raw)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StrategySpec:
+        """Deserialize `StrategySpec`, rejecting unknown keys while tolerating omitted optional defaults."""
+        if not isinstance(data, Mapping):
+            raise ValueError("StrategySpec payload must be a mapping")
+        allowed = {f.name for f in fields(cls)}
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise ValueError(f"unknown StrategySpec keys: {sorted(unknown)}")
+        kwargs: dict[str, Any] = dict(data)
+        if "sleeves" in kwargs and kwargs["sleeves"] is not None:
+            raw_sleeves = kwargs["sleeves"]
+            if not isinstance(raw_sleeves, (list, tuple)):
+                raise ValueError("sleeves must be a list or tuple of sleeve specs")
+            kwargs["sleeves"] = tuple(
+                s if isinstance(s, AlphaSleeveSpec) else AlphaSleeveSpec.from_dict(s)
+                for s in raw_sleeves
+            )
+        if "regime_allocator" in kwargs and kwargs["regime_allocator"] is not None:
+            raw_alloc = kwargs["regime_allocator"]
+            if not isinstance(raw_alloc, RegimeAllocatorSpec):
+                kwargs["regime_allocator"] = RegimeAllocatorSpec.from_dict(raw_alloc)
+        if "model_weight_cutoff_date" in kwargs and kwargs["model_weight_cutoff_date"] is not None:
+            raw_cutoff = kwargs["model_weight_cutoff_date"]
+            if isinstance(raw_cutoff, str) and not raw_cutoff.strip():
+                kwargs["model_weight_cutoff_date"] = None
+            else:
+                kwargs["model_weight_cutoff_date"] = _parse_date(raw_cutoff, "model_weight_cutoff_date")
+        return cls(**kwargs)
 
     def to_canonical_json(self) -> str:
         """Return canonical JSON string for this spec."""
@@ -850,7 +954,26 @@ def _load_tw_institutional_pit(
     return out
 
 
-def _compute_inst_flow_factor(
+def _is_ingest_verified(
+    row: Mapping[str, Any],
+    decision_utc: datetime,
+    pit_mode: str,
+    field_label: str,
+) -> bool:
+    """Return False in replay mode when `ingested_at` is missing-parseable or strictly after `decision_utc`."""
+    if pit_mode == "live_pit":
+        return True
+    ingest_raw = row.get("ingested_at")
+    if ingest_raw is None:
+        return True
+    try:
+        ingest_utc = _require_aware_datetime(ingest_raw, field_label).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return False
+    return ingest_utc <= decision_utc
+
+
+def _compute_inst_flow_factor_with_pit(
     inst_rows: Sequence[Mapping[str, Any]],
     bars: Sequence[Mapping[str, Any]],
     session_d: date,
@@ -860,9 +983,9 @@ def _compute_inst_flow_factor(
     *,
     strict_pit: bool = True,
     stats: dict[str, int] | None = None,
-) -> float | None:
+) -> tuple[float | None, bool]:
     if len(bars) < 10:
-        return None
+        return None, True
     cum_splits = _compute_cum_split_after(bars)
     adv_vols: list[float] = []
     for bar, mult in zip(bars, cum_splits):
@@ -871,12 +994,13 @@ def _compute_inst_flow_factor(
             adv_vols.append(float(vol) * mult)
     recent_vols = adv_vols[-20:]
     if len(recent_vols) < 10:
-        return None
+        return None, True
     adv_20d = sum(recent_vols) / float(len(recent_vols))
     if not math.isfinite(adv_20d) or adv_20d <= 0.0:
-        return None
+        return None, True
 
-    visible_by_date: dict[date, float] = {}
+    min_utc = datetime.min.replace(tzinfo=timezone.utc)
+    visible_by_date: dict[date, tuple[tuple[bool, datetime, datetime], float, bool]] = {}
     for row in inst_rows:
         inst_d = _parse_inst_date(row.get("date"))
         if inst_d is None or inst_d > session_d:
@@ -925,12 +1049,15 @@ def _compute_inst_flow_factor(
             if stats is not None:
                 stats["pit_rejected_count"] = stats.get("pit_rejected_count", 0) + 1
             continue
+        eff_ingest = ingest_utc if ingest_utc is not None else created_utc
         if pit_mode == "live_pit":
-            eff_ingest = ingest_utc if ingest_utc is not None else created_utc
             if eff_ingest is None or eff_ingest > decision_utc:
                 if stats is not None:
                     stats["pit_rejected_count"] = stats.get("pit_rejected_count", 0) + 1
                 continue
+            row_verified = True
+        else:
+            row_verified = eff_ingest is None or eff_ingest <= decision_utc
 
         if row.get("total_net_shares") is not None:
             net_shares = _finite_float(row.get("total_net_shares"))
@@ -943,14 +1070,45 @@ def _compute_inst_flow_factor(
         if net_shares is None:
             continue
         mult = _split_multiplier_after_date(bars, inst_d)
-        visible_by_date[inst_d] = net_shares * mult
+        dedup_key = (row_verified, avail_utc, eff_ingest or min_utc)
+        existing = visible_by_date.get(inst_d)
+        if existing is None or dedup_key > existing[0]:
+            visible_by_date[inst_d] = (dedup_key, net_shares * mult, row_verified)
 
     if len(visible_by_date) < inst_window:
-        return None
-    recent_inst = [visible_by_date[d] for d in sorted(visible_by_date)[-inst_window:]]
+        return None, True
+    recent_dates = sorted(visible_by_date)[-inst_window:]
+    recent_inst = [visible_by_date[d][1] for d in recent_dates]
+    inst_verified = all(visible_by_date[d][2] for d in recent_dates)
     avg_net_shares = sum(recent_inst) / float(inst_window)
     ratio = avg_net_shares / adv_20d
-    return float(ratio) if math.isfinite(ratio) else None
+    if not math.isfinite(ratio):
+        return None, True
+    return float(ratio), inst_verified
+
+
+def _compute_inst_flow_factor(
+    inst_rows: Sequence[Mapping[str, Any]],
+    bars: Sequence[Mapping[str, Any]],
+    session_d: date,
+    decision_utc: datetime,
+    pit_mode: str,
+    inst_window: int,
+    *,
+    strict_pit: bool = True,
+    stats: dict[str, int] | None = None,
+) -> float | None:
+    val, _ = _compute_inst_flow_factor_with_pit(
+        inst_rows,
+        bars,
+        session_d,
+        decision_utc,
+        pit_mode,
+        inst_window,
+        strict_pit=strict_pit,
+        stats=stats,
+    )
+    return val
 
 
 def _query_sec_facts_ro_safe(
@@ -1128,17 +1286,22 @@ def _query_mops_black_swans_ro_safe(
         return out
 
 
-def _sec_fundamental_score(facts: Sequence[Mapping[str, Any]]) -> float | None:
-    by_concept_period: dict[str, dict[str, float]] = {}
+def _sec_fundamental_score_with_pit(
+    facts: Sequence[Mapping[str, Any]],
+    decision_utc: datetime,
+    pit_mode: str,
+) -> tuple[float | None, bool]:
+    by_concept_period: dict[str, dict[str, tuple[float, bool]]] = {}
     for row in facts:
         concept = str(row.get("concept") or "")
         fp = str(row.get("fiscal_period") or "")
         val = _finite_float(row.get("value"))
         if not concept or not fp or val is None:
             continue
-        by_concept_period.setdefault(concept, {})[fp] = val
+        ok = _is_ingest_verified(row, decision_utc, pit_mode, "sec.ingested_at")
+        by_concept_period.setdefault(concept, {})[fp] = (val, ok)
 
-    def _yoy_growth(concepts: tuple[str, ...]) -> float | None:
+    def _yoy_growth(concepts: tuple[str, ...]) -> tuple[float | None, bool]:
         for concept in concepts:
             periods = by_concept_period.get(concept)
             if not periods:
@@ -1148,18 +1311,20 @@ def _sec_fundamental_score(facts: Sequence[Mapping[str, Any]]) -> float | None:
                 if not m:
                     continue
                 prev_fp = f"{int(m.group(1)) - 1}-{m.group(2)}"
-                if prev_fp in periods and abs(periods[prev_fp]) > 1e-12:
-                    g = (periods[fp] - periods[prev_fp]) / abs(periods[prev_fp])
+                if prev_fp in periods and abs(periods[prev_fp][0]) > 1e-12:
+                    cur_v, cur_ok = periods[fp]
+                    prev_v, prev_ok = periods[prev_fp]
+                    g = (cur_v - prev_v) / abs(prev_v)
                     if math.isfinite(g):
-                        return float(g)
-        return None
+                        return float(g), bool(cur_ok and prev_ok)
+        return None, True
 
-    rev_yoy = _yoy_growth(_SEC_REVENUE_CONCEPTS)
+    rev_yoy, rev_ok = _yoy_growth(_SEC_REVENUE_CONCEPTS)
     if rev_yoy is not None:
-        return rev_yoy
-    inc_yoy = _yoy_growth(_SEC_INCOME_CONCEPTS)
+        return rev_yoy, rev_ok
+    inc_yoy, inc_ok = _yoy_growth(_SEC_INCOME_CONCEPTS)
     if inc_yoy is not None:
-        return inc_yoy
+        return inc_yoy, inc_ok
 
     for inc_c in ("NetIncomeLoss",):
         incomes = by_concept_period.get(inc_c, {})
@@ -1167,20 +1332,32 @@ def _sec_fundamental_score(facts: Sequence[Mapping[str, Any]]) -> float | None:
             equities = by_concept_period.get(eq_c, {})
             common = sorted(incomes.keys() & equities.keys(), reverse=True)
             for fp in common:
-                if equities[fp] > 1e-12:
-                    roe = incomes[fp] / equities[fp]
+                eq_v, eq_ok = equities[fp]
+                if eq_v > 1e-12:
+                    inc_v, inc_ok = incomes[fp]
+                    roe = inc_v / eq_v
                     if math.isfinite(roe):
-                        return float(roe)
-    return None
+                        return float(roe), bool(inc_ok and eq_ok)
+    return None, True
 
 
-def _mops_fundamental_score(rev_rows: Sequence[Mapping[str, Any]]) -> float | None:
+def _sec_fundamental_score(facts: Sequence[Mapping[str, Any]]) -> float | None:
+    val, _ = _sec_fundamental_score_with_pit(facts, datetime.max.replace(tzinfo=timezone.utc), "live_pit")
+    return val
+
+
+def _mops_fundamental_score_with_pit(
+    rev_rows: Sequence[Mapping[str, Any]],
+    decision_utc: datetime,
+    pit_mode: str,
+) -> tuple[float | None, bool]:
     if not rev_rows:
-        return None
+        return None, True
     latest = rev_rows[0]
+    latest_ok = _is_ingest_verified(latest, decision_utc, pit_mode, "mops.ingested_at")
     yoy_pct = _finite_float(latest.get("yoy_pct"))
     if yoy_pct is not None:
-        return float(yoy_pct / 100.0)
+        return float(yoy_pct / 100.0), latest_ok
     ym = str(latest.get("revenue_ym") or "")
     rev_cur = _finite_float(latest.get("revenue"))
     if re.fullmatch(r"\d{4}-\d{2}", ym) and rev_cur is not None:
@@ -1189,8 +1366,14 @@ def _mops_fundamental_score(rev_rows: Sequence[Mapping[str, Any]]) -> float | No
             if str(row.get("revenue_ym") or "") == prev_ym:
                 rev_prev = _finite_float(row.get("revenue"))
                 if rev_prev is not None and rev_prev > 1e-12:
-                    return float((rev_cur - rev_prev) / rev_prev)
-    return None
+                    prev_ok = _is_ingest_verified(row, decision_utc, pit_mode, "mops.ingested_at")
+                    return float((rev_cur - rev_prev) / rev_prev), bool(latest_ok and prev_ok)
+    return None, True
+
+
+def _mops_fundamental_score(rev_rows: Sequence[Mapping[str, Any]]) -> float | None:
+    val, _ = _mops_fundamental_score_with_pit(rev_rows, datetime.max.replace(tzinfo=timezone.utc), "live_pit")
+    return val
 
 
 def _evaluate_macro_regime_gate(
@@ -1343,6 +1526,193 @@ def _collect_black_swans(
     return black_swan_set
 
 
+def _compute_raw_momentum(closes: Sequence[float], lookback_days: int) -> float | None:
+    if len(closes) >= lookback_days + 1:
+        base_px = closes[-(lookback_days + 1)]
+        if base_px > 0.0:
+            val = (closes[-1] / base_px) - 1.0
+            return float(val) if math.isfinite(val) else None
+    return None
+
+
+def _compute_raw_pullback(closes: Sequence[float], ma_trend_window: int, pullback_band: float) -> float | None:
+    if len(closes) >= ma_trend_window:
+        ma = sum(closes[-ma_trend_window:]) / float(ma_trend_window)
+        if ma > 0.0:
+            dist = (closes[-1] / ma) - 1.0
+            if pullback_band > 0.0:
+                val = max(-pullback_band, min(pullback_band, -dist))
+            else:
+                val = -dist
+            return float(val) if math.isfinite(val) else None
+    return None
+
+
+def _compute_raw_low_vol(closes: Sequence[float], vol_window: int) -> float | None:
+    if len(closes) >= vol_window + 1:
+        win_closes = closes[-(vol_window + 1) :]
+        rets = [
+            (win_closes[i] / win_closes[i - 1]) - 1.0
+            for i in range(1, len(win_closes))
+            if win_closes[i - 1] > 0.0
+        ]
+        if len(rets) == vol_window:
+            vol = float(np.std(np.array(rets, dtype=np.float64), ddof=1))
+            if math.isfinite(vol):
+                return -vol
+    return None
+
+
+def _load_pit_market_inputs(
+    spec: StrategySpec,
+    clean_tickers: Sequence[str],
+    start_d: date,
+    session_d: date,
+    decision_utc: datetime,
+    *,
+    need_bars: bool = True,
+    need_inst: bool,
+    need_fundamentals: bool,
+    db_manager: Any | None = None,
+    con: Any | None = None,
+    bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    inst_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    fundamentals_by_ticker: Mapping[str, float | None] | None = None,
+    black_swan_tickers: Iterable[str] | None = None,
+    strict_pit: bool = True,
+    benchmark_start_d: date | None = None,
+    fund_verified_out: dict[str, bool] | None = None,
+) -> tuple[
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[Mapping[str, Any]]],
+    dict[str, float | None],
+    set[str],
+    list[Mapping[str, Any]],
+    dict[str, int],
+]:
+    pit_stats: dict[str, int] = {"pit_rejected_count": 0}
+    raw_bars_map: dict[str, list[Mapping[str, Any]]] = {tk: [] for tk in clean_tickers} if need_bars else {}
+    if need_bars:
+        if bars_by_ticker is not None:
+            for tk in clean_tickers:
+                raw_bars_map[tk] = list(bars_by_ticker.get(tk, ()))
+        elif db_manager is not None and clean_tickers:
+            rows = db_manager.query_backtest_daily_bars(
+                market=spec.market,
+                tickers=clean_tickers,
+                start_date=start_d,
+                end_date=session_d,
+                decision_at=decision_utc,
+                mode=spec.pit_mode,
+                vintage_id=spec.vintage_id,
+            )
+            for row in rows:
+                raw_bars_map.setdefault(str(row["ticker"]).upper(), []).append(row)
+
+    managed_ctx = None
+    active_con = con
+    if active_con is None and db_manager is not None and getattr(db_manager, "enabled", True):
+        managed_ctx = db_manager._get_connection(read_only=True)
+        active_con = managed_ctx.__enter__()
+
+    loaded_benchmark_bars: list[Mapping[str, Any]] = []
+    try:
+        if need_bars and bars_by_ticker is None and db_manager is None and active_con is not None and clean_tickers:
+            rows = _load_bars_from_con(
+                active_con,
+                spec.market,
+                clean_tickers,
+                start_d,
+                session_d,
+                decision_utc,
+                spec.pit_mode,
+                spec.vintage_id,
+                stats=pit_stats,
+            )
+            for row in rows:
+                raw_bars_map.setdefault(str(row["ticker"]).upper(), []).append(row)
+
+        if benchmark_start_d is not None and spec.benchmark_ticker:
+            if bars_by_ticker is not None and bars_by_ticker.get(spec.benchmark_ticker):
+                loaded_benchmark_bars = list(bars_by_ticker[spec.benchmark_ticker])
+            elif db_manager is not None:
+                loaded_benchmark_bars = list(
+                    db_manager.query_backtest_daily_bars(
+                        market=spec.market,
+                        tickers=[spec.benchmark_ticker],
+                        start_date=benchmark_start_d,
+                        end_date=session_d,
+                        decision_at=decision_utc,
+                        mode=spec.pit_mode,
+                        vintage_id=spec.vintage_id,
+                    )
+                )
+            elif active_con is not None:
+                loaded_benchmark_bars = _load_bars_from_con(
+                    active_con,
+                    spec.market,
+                    [spec.benchmark_ticker],
+                    benchmark_start_d,
+                    session_d,
+                    decision_utc,
+                    spec.pit_mode,
+                    spec.vintage_id,
+                    stats=pit_stats,
+                )
+
+        filtered_bars: dict[str, list[dict[str, Any]]] = (
+            {
+                tk: _filter_bars_pit(raw_bars_map.get(tk, ()), session_d, decision_utc, spec.pit_mode, stats=pit_stats)
+                for tk in clean_tickers
+            }
+            if need_bars
+            else {}
+        )
+
+        raw_inst_map: dict[str, list[Mapping[str, Any]]] = {}
+        if need_inst:
+            if inst_by_ticker is not None:
+                raw_inst_map = {tk: list(inst_by_ticker.get(tk, ())) for tk in clean_tickers}
+            elif spec.market == "TW" and active_con is not None:
+                raw_inst_map = _load_tw_institutional_pit(
+                    active_con,
+                    clean_tickers,
+                    start_d,
+                    session_d,
+                    decision_utc,
+                    spec.pit_mode,
+                    strict_pit=strict_pit,
+                    stats=pit_stats,
+                )
+
+        sub_mode = "live_pit" if spec.pit_mode == "live_pit" else "replay"
+        raw_fund_map: dict[str, float | None] = {}
+        if need_fundamentals:
+            if fundamentals_by_ticker is not None:
+                raw_fund_map = {tk: _finite_float(fundamentals_by_ticker.get(tk)) for tk in clean_tickers}
+                if fund_verified_out is not None:
+                    for tk in clean_tickers:
+                        fund_verified_out[tk] = True
+            elif active_con is not None:
+                for tk in clean_tickers:
+                    if spec.market == "US":
+                        facts = _query_sec_facts_ro_safe(active_con, tk, decision_utc, sub_mode)
+                        score, ok = _sec_fundamental_score_with_pit(facts, decision_utc, spec.pit_mode)
+                    else:
+                        revs = _query_mops_revenue_ro_safe(active_con, tk, decision_utc, sub_mode)
+                        score, ok = _mops_fundamental_score_with_pit(revs, decision_utc, spec.pit_mode)
+                    raw_fund_map[tk] = score
+                    if fund_verified_out is not None:
+                        fund_verified_out[tk] = ok
+
+        black_swan_set = _collect_black_swans(spec, clean_tickers, decision_utc, active_con, black_swan_tickers)
+    finally:
+        if managed_ctx is not None:
+            managed_ctx.__exit__(None, None, None)
+
+    return filtered_bars, raw_inst_map, raw_fund_map, black_swan_set, loaded_benchmark_bars, pit_stats
+
+
 def generate_factor_signals(
     spec: StrategySpec,
     session_date: date | datetime | str,
@@ -1382,89 +1752,22 @@ def generate_factor_signals(
     )
     start_d = session_d - timedelta(days=max_bars_needed * 3 + 30)
 
-    pit_stats: dict[str, int] = {"pit_rejected_count": 0}
-    raw_bars_map: dict[str, list[Mapping[str, Any]]] = {tk: [] for tk in clean_tickers}
-    if bars_by_ticker is not None:
-        for tk in clean_tickers:
-            raw_bars_map[tk] = list(bars_by_ticker.get(tk, ()))
-    elif db_manager is not None:
-        rows = db_manager.query_backtest_daily_bars(
-            market=spec.market,
-            tickers=clean_tickers,
-            start_date=start_d,
-            end_date=session_d,
-            decision_at=decision_utc,
-            mode=spec.pit_mode,
-            vintage_id=spec.vintage_id,
-        )
-        for row in rows:
-            raw_bars_map.setdefault(str(row["ticker"]).upper(), []).append(row)
-
-    managed_ctx = None
-    active_con = con
-    if active_con is None and db_manager is not None and getattr(db_manager, "enabled", True):
-        managed_ctx = db_manager._get_connection(read_only=True)
-        active_con = managed_ctx.__enter__()
-
-    try:
-        # 1. Load price bars strictly <= decision_utc from backtest_daily_bars if con was passed directly
-        if bars_by_ticker is None and db_manager is None and active_con is not None:
-            rows = _load_bars_from_con(
-                active_con,
-                spec.market,
-                clean_tickers,
-                start_d,
-                session_d,
-                decision_utc,
-                spec.pit_mode,
-                spec.vintage_id,
-                stats=pit_stats,
-            )
-            for row in rows:
-                raw_bars_map.setdefault(str(row["ticker"]).upper(), []).append(row)
-
-        filtered_bars: dict[str, list[dict[str, Any]]] = {
-            tk: _filter_bars_pit(raw_bars_map.get(tk, ()), session_d, decision_utc, spec.pit_mode, stats=pit_stats)
-            for tk in clean_tickers
-        }
-
-        # 2. Load TW institutional flow if needed
-        raw_inst_map: dict[str, list[Mapping[str, Any]]] = {}
-        if spec.market == "TW" and spec.inst_weight > 0.0:
-            if inst_by_ticker is not None:
-                raw_inst_map = {tk: list(inst_by_ticker.get(tk, ())) for tk in clean_tickers}
-            elif active_con is not None:
-                raw_inst_map = _load_tw_institutional_pit(
-                    active_con,
-                    clean_tickers,
-                    start_d,
-                    session_d,
-                    decision_utc,
-                    spec.pit_mode,
-                    strict_pit=strict_pit,
-                    stats=pit_stats,
-                )
-
-        # 3. Load SEC/MOPS fundamentals if enabled
-        sub_mode = "live_pit" if spec.pit_mode == "live_pit" else "replay"
-        raw_fund_map: dict[str, float | None] = {}
-        if spec.use_sec_mops_fundamentals and spec.fundamental_weight > 0.0:
-            if fundamentals_by_ticker is not None:
-                raw_fund_map = {tk: _finite_float(fundamentals_by_ticker.get(tk)) for tk in clean_tickers}
-            elif active_con is not None:
-                for tk in clean_tickers:
-                    if spec.market == "US":
-                        facts = _query_sec_facts_ro_safe(active_con, tk, decision_utc, sub_mode)
-                        raw_fund_map[tk] = _sec_fundamental_score(facts)
-                    else:
-                        revs = _query_mops_revenue_ro_safe(active_con, tk, decision_utc, sub_mode)
-                        raw_fund_map[tk] = _mops_fundamental_score(revs)
-
-        # 4. Black-swan events (SEC 8-K / MOPS Art. 4)
-        black_swan_set = _collect_black_swans(spec, clean_tickers, decision_utc, active_con, black_swan_tickers)
-    finally:
-        if managed_ctx is not None:
-            managed_ctx.__exit__(None, None, None)
+    filtered_bars, raw_inst_map, raw_fund_map, black_swan_set, _, pit_stats = _load_pit_market_inputs(
+        spec,
+        clean_tickers,
+        start_d,
+        session_d,
+        decision_utc,
+        need_inst=(spec.market == "TW" and spec.inst_weight > 0.0),
+        need_fundamentals=(spec.use_sec_mops_fundamentals and spec.fundamental_weight > 0.0),
+        db_manager=db_manager,
+        con=con,
+        bars_by_ticker=bars_by_ticker,
+        inst_by_ticker=inst_by_ticker,
+        fundamentals_by_ticker=fundamentals_by_ticker,
+        black_swan_tickers=black_swan_tickers,
+        strict_pit=strict_pit,
+    )
 
     # 5. Macro regime exposure gate
     if macro_exposure_override is not None:
@@ -1498,40 +1801,9 @@ def generate_factor_signals(
                 continue
         closes = [b["adj_close"] for b in bars]
 
-        # Momentum
-        mom_val: float | None = None
-        if len(closes) >= spec.momentum_lookback_days + 1:
-            base_px = closes[-(spec.momentum_lookback_days + 1)]
-            if base_px > 0.0:
-                mom_val = (closes[-1] / base_px) - 1.0
-        raw_factors["momentum"][tk] = mom_val
-
-        # MA pullback
-        pb_val: float | None = None
-        if len(closes) >= spec.ma_trend_window:
-            ma = sum(closes[-spec.ma_trend_window:]) / float(spec.ma_trend_window)
-            if ma > 0.0:
-                dist = (closes[-1] / ma) - 1.0
-                if spec.pullback_band > 0.0:
-                    pb_val = max(-spec.pullback_band, min(spec.pullback_band, -dist))
-                else:
-                    pb_val = -dist
-        raw_factors["pullback"][tk] = pb_val
-
-        # Low-volatility
-        lv_val: float | None = None
-        if len(closes) >= spec.vol_window + 1:
-            win_closes = closes[-(spec.vol_window + 1):]
-            rets = [
-                (win_closes[i] / win_closes[i - 1]) - 1.0
-                for i in range(1, len(win_closes))
-                if win_closes[i - 1] > 0.0
-            ]
-            if len(rets) == spec.vol_window:
-                vol = float(np.std(np.array(rets, dtype=np.float64), ddof=1))
-                if math.isfinite(vol):
-                    lv_val = -vol
-        raw_factors["low_vol"][tk] = lv_val
+        raw_factors["momentum"][tk] = _compute_raw_momentum(closes, spec.momentum_lookback_days)
+        raw_factors["pullback"][tk] = _compute_raw_pullback(closes, spec.ma_trend_window, spec.pullback_band)
+        raw_factors["low_vol"][tk] = _compute_raw_low_vol(closes, spec.vol_window)
 
         # TW institutional net flow normalized by 20D split-normalized ADV (shares)
         if spec.market == "TW" and spec.inst_weight > 0.0:
@@ -1811,6 +2083,570 @@ def generate_foundation_signals(
     return signals_by_ticker, black_swan_set, macro_exposure, metadata
 
 
+def _sleeve_int_param(
+    sleeve: AlphaSleeveSpec,
+    keys: tuple[str, ...],
+    default: int,
+    minimum: int,
+) -> int:
+    params = sleeve.params or {}
+    for k in keys:
+        if k in params and params[k] is not None:
+            val = params[k]
+            if isinstance(val, bool) or not isinstance(val, int) or val < minimum:
+                raise ValueError(f"sleeve {sleeve.sleeve_id!r} param {k!r} must be an integer >= {minimum}")
+            return int(val)
+    return int(default)
+
+
+def _sleeve_float_param(
+    sleeve: AlphaSleeveSpec,
+    keys: tuple[str, ...],
+    default: float,
+    minimum: float = 0.0,
+) -> float:
+    params = sleeve.params or {}
+    for k in keys:
+        if k in params and params[k] is not None:
+            fv = _finite_float(params[k])
+            if fv is None or fv < minimum:
+                raise ValueError(f"sleeve {sleeve.sleeve_id!r} param {k!r} must be finite and >= {minimum}")
+            return float(fv)
+    return float(default)
+
+
+def _lookup_revision_cutoff(
+    cutoffs: Mapping[str, str],
+    model_norm: str,
+    revision: str | None,
+) -> str | None:
+    if not revision:
+        return None
+    rev = str(revision).strip()
+    if not rev:
+        return None
+    if model_norm:
+        key_full = f"{model_norm}@{rev}"
+        if key_full in cutoffs:
+            return cutoffs[key_full]
+    if rev in cutoffs:
+        return cutoffs[rev]
+    for k, v in cutoffs.items():
+        if "@" in k:
+            k_model, k_rev = k.split("@", 1)
+            if normalize_model_name(k_model) == model_norm and k_rev.strip() == rev:
+                return v
+    return None
+
+
+def _evaluate_factor_sleeve(
+    sleeve: AlphaSleeveSpec,
+    spec: StrategySpec,
+    session_d: date,
+    decision_utc: datetime,
+    clean_tickers: Sequence[str],
+    filtered_bars: Mapping[str, Sequence[Mapping[str, Any]]],
+    raw_inst_map: Mapping[str, Sequence[Mapping[str, Any]]],
+    raw_fund_map: Mapping[str, float | None],
+    stale_set: set[str],
+    *,
+    strict_pit: bool,
+    pit_stats: dict[str, int],
+    bars_no_lookahead: bool,
+    raw_fund_verified: Mapping[str, bool] | None = None,
+) -> SleeveSignalResult:
+    min_valid = _sleeve_int_param(sleeve, ("min_valid_tickers",), spec.min_valid_tickers, 1)
+    raw_values: dict[str, float | None] = {}
+    sleeve_no_lookahead = bars_no_lookahead
+
+    if sleeve.sleeve_type == "momentum":
+        lookback = _sleeve_int_param(sleeve, ("momentum_lookback_days", "lookback_days", "window"), spec.momentum_lookback_days, 1)
+        for tk in clean_tickers:
+            if tk in stale_set:
+                raw_values[tk] = None
+                continue
+            closes = [b["adj_close"] for b in filtered_bars.get(tk, ())]
+            raw_values[tk] = _compute_raw_momentum(closes, lookback)
+    elif sleeve.sleeve_type == "ma_pullback":
+        ma_win = _sleeve_int_param(sleeve, ("ma_trend_window", "ma_window", "window"), spec.ma_trend_window, 1)
+        pb_band = _sleeve_float_param(sleeve, ("pullback_band", "band"), spec.pullback_band, 0.0)
+        for tk in clean_tickers:
+            if tk in stale_set:
+                raw_values[tk] = None
+                continue
+            closes = [b["adj_close"] for b in filtered_bars.get(tk, ())]
+            raw_values[tk] = _compute_raw_pullback(closes, ma_win, pb_band)
+    elif sleeve.sleeve_type == "low_vol":
+        vol_win = _sleeve_int_param(sleeve, ("vol_window", "lookback_days", "window"), spec.vol_window, 2)
+        for tk in clean_tickers:
+            if tk in stale_set:
+                raw_values[tk] = None
+                continue
+            closes = [b["adj_close"] for b in filtered_bars.get(tk, ())]
+            raw_values[tk] = _compute_raw_low_vol(closes, vol_win)
+    elif sleeve.sleeve_type == "institutional_flow":
+        inst_win = _sleeve_int_param(sleeve, ("inst_window", "window"), spec.inst_window, 1)
+        for tk in clean_tickers:
+            if tk in stale_set:
+                raw_values[tk] = None
+                continue
+            bars = filtered_bars.get(tk, ())
+            if spec.market == "TW" or raw_inst_map.get(tk):
+                val, tk_inst_ok = _compute_inst_flow_factor_with_pit(
+                    raw_inst_map.get(tk, ()),
+                    bars,
+                    session_d,
+                    decision_utc,
+                    spec.pit_mode,
+                    inst_win,
+                    strict_pit=strict_pit,
+                    stats=pit_stats,
+                )
+                raw_values[tk] = val
+                if val is not None and not tk_inst_ok:
+                    sleeve_no_lookahead = False
+            else:
+                raw_values[tk] = None
+    elif sleeve.sleeve_type == "fundamental_pit":
+        for tk in clean_tickers:
+            if tk in stale_set:
+                raw_values[tk] = None
+                continue
+            val = raw_fund_map.get(tk)
+            raw_values[tk] = val
+            if val is not None and raw_fund_verified is not None and not raw_fund_verified.get(tk, True):
+                sleeve_no_lookahead = False
+    else:
+        raise ValueError(f"unsupported factor sleeve_type: {sleeve.sleeve_type!r}")
+
+    z_scores, z_stats = _cross_sectional_zscores(raw_values, min_valid)
+    mu_daily = {
+        tk: float(max(-0.02, min(0.02, z_val * spec.daily_vol_scale)))
+        for tk, z_val in z_scores.items()
+    }
+    coverage = float(len(mu_daily) / len(clean_tickers)) if clean_tickers else 0.0
+    provenance = compute_canonical_sha256(
+        {
+            "sleeve": sleeve.to_dict(),
+            "session_date": session_d.isoformat(),
+            "tickers": sorted(mu_daily.keys()),
+        }
+    )
+    return SleeveSignalResult(
+        sleeve_id=sleeve.sleeve_id,
+        sleeve_type=sleeve.sleeve_type,
+        decision_session=session_d,
+        scores=z_scores,
+        mu_daily=mu_daily,
+        coverage_ratio=coverage,
+        is_contaminated=False,
+        cutoff_date=None,
+        model_revision=None,
+        source_tier="pit_verified" if sleeve_no_lookahead else "replay_unverified_ingest",
+        no_lookahead_verified=sleeve_no_lookahead,
+        provenance_digest=provenance,
+        metadata={"factor_stats": z_stats},
+    )
+
+
+def _evaluate_foundation_sleeve(
+    sleeve: AlphaSleeveSpec,
+    spec: StrategySpec,
+    session_d: date,
+    decision_dt: datetime,
+    clean_tickers: Sequence[str],
+    store: ForecastStore | None,
+) -> tuple[SleeveSignalResult, int]:
+    eff_model = normalize_model_name(sleeve.model_name or spec.model_name)
+    eff_revision = sleeve.model_revision or spec.model_revision
+    eff_horizon = _sleeve_int_param(sleeve, ("forecast_horizon", "horizon"), spec.forecast_horizon, 1)
+    params = sleeve.params or {}
+    eff_target_type = str(params.get("target_type") or spec.target_type)
+
+    fm_spec = StrategySpec(
+        strategy_name=f"{spec.strategy_name}:{sleeve.sleeve_id}",
+        market=spec.market,
+        currency=spec.currency,
+        signal_source="foundation_model",
+        benchmark_ticker=spec.benchmark_ticker,
+        daily_vol_scale=spec.daily_vol_scale,
+        use_black_swan_filter=False,
+        use_macro_regime_gate=False,
+        model_name=eff_model or None,
+        model_revision=eff_revision,
+        model_weight_cutoff_date=sleeve.model_weight_cutoff_date,
+        forecast_horizon=eff_horizon,
+        target_type=eff_target_type,
+        pit_mode=spec.pit_mode,
+        vintage_id=spec.vintage_id,
+    )
+    sigs, _, _, fm_meta = generate_foundation_signals(
+        fm_spec,
+        session_d,
+        clean_tickers,
+        decision_at=decision_dt,
+        forecast_store=store,
+        macro_exposure_override=1.0,
+    )
+
+    cutoffs = sleeve.model_revision_cutoffs
+    resolved_cutoff: str | None = None
+    if cutoffs is not None:
+        if eff_revision is not None:
+            resolved_cutoff = _lookup_revision_cutoff(cutoffs, eff_model, eff_revision)
+            is_contaminated = is_pretraining_contaminated(session_d, resolved_cutoff)
+        else:
+            if not sigs:
+                resolved_cutoff = None
+                is_contaminated = True
+            else:
+                matched_cutoffs: list[str] = []
+                is_contaminated = False
+                for row in sigs.values():
+                    rec_model = normalize_model_name(row.get("model_name") or eff_model)
+                    rec_rev = str(row.get("model_revision") or "").strip() or None
+                    fc_cutoff = _lookup_revision_cutoff(cutoffs, rec_model, rec_rev)
+                    if is_pretraining_contaminated(session_d, fc_cutoff):
+                        is_contaminated = True
+                    if fc_cutoff is not None:
+                        matched_cutoffs.append(fc_cutoff)
+                resolved_cutoff = max(matched_cutoffs) if matched_cutoffs else None
+    else:
+        resolved_cutoff = (
+            sleeve.model_weight_cutoff_date.isoformat()
+            if isinstance(sleeve.model_weight_cutoff_date, date)
+            else sleeve.model_weight_cutoff_date
+        )
+        is_contaminated = is_pretraining_contaminated(session_d, resolved_cutoff)
+
+    scores: dict[str, float] = {}
+    mu_daily: dict[str, float] = {}
+    for tk, row in sigs.items():
+        mu_val = float(row["mu_daily"])
+        raw_val = _finite_float(row.get("raw_expected_daily_return"))
+        scores[tk] = float(raw_val) if raw_val is not None else mu_val
+        mu_daily[tk] = mu_val
+
+    coverage = float(len(mu_daily) / len(clean_tickers)) if clean_tickers else 0.0
+    provenance = compute_canonical_sha256(
+        {
+            "sleeve": sleeve.to_dict(),
+            "session_date": session_d.isoformat(),
+            "model_name": eff_model or None,
+            "model_revision": eff_revision,
+            "cutoff_date": resolved_cutoff,
+            "tickers": sorted(mu_daily.keys()),
+        }
+    )
+    res = SleeveSignalResult(
+        sleeve_id=sleeve.sleeve_id,
+        sleeve_type=sleeve.sleeve_type,
+        decision_session=session_d,
+        scores=scores,
+        mu_daily=mu_daily,
+        coverage_ratio=coverage,
+        is_contaminated=is_contaminated,
+        cutoff_date=resolved_cutoff,
+        model_revision=eff_revision,
+        source_tier="pit_verified",
+        no_lookahead_verified=True,
+        provenance_digest=provenance,
+        metadata={
+            "model_name": eff_model or None,
+            "forecast_horizon": eff_horizon,
+            "pit_rejected_count": int(fm_meta.get("pit_rejected_count", 0)),
+        },
+    )
+    return res, int(fm_meta.get("pit_rejected_count", 0))
+
+
+def generate_multi_sleeve_signals(
+    spec: StrategySpec,
+    session_date: date | datetime | str,
+    tickers: Sequence[str],
+    *,
+    decision_at: datetime | None = None,
+    db_manager: Any | None = None,
+    covariate_store: CovariateStore | None = None,
+    forecast_store: ForecastStore | None = None,
+    db_path: str | Path | None = None,
+    con: Any | None = None,
+    bars_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    benchmark_bars: Sequence[Mapping[str, Any]] | None = None,
+    macro_observations: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    inst_by_ticker: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    fundamentals_by_ticker: Mapping[str, float | None] | None = None,
+    black_swan_tickers: Iterable[str] | None = None,
+    macro_exposure_override: float | None = None,
+    max_bar_staleness_sessions: int | None = 5,
+    strict_pit: bool = True,
+    session_index: int | None = None,
+    settled_sleeve_ic_history: Mapping[str, Sequence[tuple[int, float, bool]]] | None = None,
+    prev_sleeve_weights: Mapping[str, float] | None = None,
+) -> tuple[dict[str, dict[str, Any]], set[str], float, dict[str, Any]]:
+    """Evaluate all configured alpha sleeves, classify PIT macro regime, and blend clean signals."""
+    if spec.signal_source != "multi_sleeve" or not spec.sleeves:
+        raise ValueError("generate_multi_sleeve_signals requires StrategySpec with signal_source='multi_sleeve'")
+    allocator_spec = spec.regime_allocator if spec.regime_allocator is not None else RegimeAllocatorSpec()
+
+    session_d = _parse_date(session_date, "session_date")
+    decision_dt = (
+        _require_aware_datetime(decision_at, "decision_at")
+        if decision_at is not None
+        else market_decision_timestamp(session_d, spec.market)
+    )
+    decision_utc = decision_dt.astimezone(timezone.utc)
+    clean_tickers = list(dict.fromkeys(str(t).strip().upper() for t in tickers if str(t).strip()))
+
+    factor_sleeve_types = {"momentum", "ma_pullback", "low_vol", "institutional_flow", "fundamental_pit"}
+    supported_multi_types = factor_sleeve_types | {"foundation_model"}
+    for sleeve in spec.sleeves:
+        if sleeve.sleeve_type not in supported_multi_types:
+            raise ValueError(f"unsupported sleeve_type in generate_multi_sleeve_signals: {sleeve.sleeve_type!r}")
+
+    need_factor_bars = any(s.sleeve_type in factor_sleeve_types for s in spec.sleeves)
+    need_inst = any(s.sleeve_type == "institutional_flow" for s in spec.sleeves)
+    need_fundamentals = any(s.sleeve_type == "fundamental_pit" for s in spec.sleeves)
+    need_foundation = any(s.sleeve_type == "foundation_model" for s in spec.sleeves)
+
+    max_bars_needed = max(spec.momentum_lookback_days + 1, spec.ma_trend_window, spec.vol_window + 1, 20)
+    for sleeve in spec.sleeves:
+        if sleeve.sleeve_type == "momentum":
+            lb = _sleeve_int_param(sleeve, ("momentum_lookback_days", "lookback_days", "window"), spec.momentum_lookback_days, 1)
+            max_bars_needed = max(max_bars_needed, lb + 1)
+        elif sleeve.sleeve_type == "ma_pullback":
+            mw = _sleeve_int_param(sleeve, ("ma_trend_window", "ma_window", "window"), spec.ma_trend_window, 1)
+            max_bars_needed = max(max_bars_needed, mw)
+        elif sleeve.sleeve_type == "low_vol":
+            vw = _sleeve_int_param(sleeve, ("vol_window", "lookback_days", "window"), spec.vol_window, 2)
+            max_bars_needed = max(max_bars_needed, vw + 1)
+
+    start_d = session_d - timedelta(days=max_bars_needed * 3 + 30)
+    bm_start_d = session_d - timedelta(days=max(allocator_spec.benchmark_ma_window, 60) * 3 + 30)
+
+    raw_fund_verified: dict[str, bool] = {}
+    filtered_bars, raw_inst_map, raw_fund_map, black_swan_set, loaded_bm_bars, pit_stats = _load_pit_market_inputs(
+        spec,
+        clean_tickers if (need_factor_bars or spec.use_black_swan_filter) else [],
+        start_d,
+        session_d,
+        decision_utc,
+        need_bars=need_factor_bars,
+        need_inst=need_inst,
+        need_fundamentals=need_fundamentals,
+        db_manager=db_manager,
+        con=con,
+        bars_by_ticker=bars_by_ticker,
+        inst_by_ticker=inst_by_ticker,
+        fundamentals_by_ticker=fundamentals_by_ticker,
+        black_swan_tickers=black_swan_tickers,
+        strict_pit=strict_pit,
+        benchmark_start_d=bm_start_d if benchmark_bars is None else None,
+        fund_verified_out=raw_fund_verified,
+    )
+    resolved_bm_bars = list(benchmark_bars) if benchmark_bars is not None else loaded_bm_bars
+
+    stale_tickers: list[str] = []
+    if need_factor_bars and max_bar_staleness_sessions is not None:
+        for tk in clean_tickers:
+            bars = filtered_bars.get(tk, [])
+            if bars:
+                latest_bar_d = bars[-1]["date"]
+                if _count_trading_sessions_after(latest_bar_d, session_d, spec.market) > max_bar_staleness_sessions:
+                    stale_tickers.append(tk)
+    stale_set = set(stale_tickers)
+
+    bars_no_lookahead = True
+    if spec.pit_mode != "live_pit":
+        for tk_bars in filtered_bars.values():
+            for b in tk_bars:
+                ing = b.get("ingested_at")
+                if ing is not None and ing > decision_utc:
+                    bars_no_lookahead = False
+                    break
+            if not bars_no_lookahead:
+                break
+
+    store = forecast_store
+    if need_foundation and store is None:
+        if db_path is not None:
+            store = ForecastStore(db_path, read_only=True)
+        elif db_manager is not None and getattr(db_manager, "db_path", None):
+            store = ForecastStore(db_manager.db_path, read_only=True)
+
+    sleeve_results_obj: dict[str, SleeveSignalResult] = {}
+    total_pit_rejected = int(pit_stats["pit_rejected_count"])
+
+    for sleeve in spec.sleeves:
+        if sleeve.sleeve_type in factor_sleeve_types:
+            res = _evaluate_factor_sleeve(
+                sleeve,
+                spec,
+                session_d,
+                decision_utc,
+                clean_tickers,
+                filtered_bars,
+                raw_inst_map,
+                raw_fund_map,
+                stale_set,
+                strict_pit=strict_pit,
+                pit_stats=pit_stats,
+                bars_no_lookahead=bars_no_lookahead,
+                raw_fund_verified=raw_fund_verified,
+            )
+            sleeve_results_obj[sleeve.sleeve_id] = res
+        else:
+            res, fm_rejected = _evaluate_foundation_sleeve(
+                sleeve,
+                spec,
+                session_d,
+                decision_dt,
+                clean_tickers,
+                store,
+            )
+            total_pit_rejected += fm_rejected
+            sleeve_results_obj[sleeve.sleeve_id] = res
+
+    total_pit_rejected = int(pit_stats["pit_rejected_count"]) + sum(
+        int(r.metadata.get("pit_rejected_count", 0))
+        for r in sleeve_results_obj.values()
+        if r.sleeve_type == "foundation_model"
+    )
+
+    if macro_observations is not None:
+        resolved_macro_obs = macro_observations
+    elif covariate_store is not None:
+        cov_mode = "live_pit" if spec.pit_mode == "live_pit" else "replay"
+        resolved_macro_obs = covariate_store.get_observations_batch(
+            ("VIX", "HYG_IEF_PRICE_RATIO", "HYG", "IEF", "UST_10Y_2Y", "UST_10Y", "UST_2Y"),
+            as_of=decision_utc,
+            include_revisions=True,
+            mode=cov_mode,
+        )
+    else:
+        resolved_macro_obs = {}
+
+    regime_info = classify_pit_regime(
+        decision_at=decision_dt,
+        market=spec.market,
+        macro_observations=resolved_macro_obs,
+        benchmark_bars=resolved_bm_bars,
+        spec=allocator_spec,
+        pit_mode=spec.pit_mode,
+    )
+
+    if macro_exposure_override is not None:
+        exp_val = _finite_float(macro_exposure_override)
+        if exp_val is None or not 0.0 <= exp_val <= 1.0:
+            raise ValueError("macro_exposure_override must be finite and in [0, 1]")
+        regime_info_for_alloc = {**regime_info, "exposure_cap": float(exp_val)}
+    else:
+        regime_info_for_alloc = regime_info
+
+    resolved_session_index = 0 if session_index is None else session_index
+    current_contaminated = {sid: res.is_contaminated for sid, res in sleeve_results_obj.items()}
+    alloc_result = allocate_sleeve_weights(
+        spec.sleeves,
+        regime_info_for_alloc,
+        allocator_spec,
+        session_index=resolved_session_index,
+        settled_sleeve_ic_history=settled_sleeve_ic_history,
+        current_contaminated=current_contaminated,
+        prev_weights=prev_sleeve_weights,
+        max_total_weight=spec.max_total_weight,
+    )
+
+    sleeve_weights: dict[str, float] = dict(alloc_result["weights"])
+    active_weighted = [
+        (s, float(sleeve_weights[s.sleeve_id]))
+        for s in spec.sleeves
+        if float(sleeve_weights[s.sleeve_id]) > 1e-12
+    ]
+    total_active_weight = sum(w for _, w in active_weighted)
+
+    signals_by_ticker: dict[str, dict[str, Any]] = {}
+    excluded_tickers: list[str] = []
+    if active_weighted and total_active_weight > 0.0:
+        for tk in clean_tickers:
+            avail = [
+                (s, w)
+                for s, w in active_weighted
+                if tk in sleeve_results_obj[s.sleeve_id].mu_daily
+            ]
+            if spec.missing_policy == "exclude":
+                if len(avail) != len(active_weighted):
+                    excluded_tickers.append(tk)
+                    continue
+            else:
+                if not avail:
+                    excluded_tickers.append(tk)
+                    continue
+            avail_w = sum(w for _, w in avail)
+            if avail_w <= 0.0:
+                excluded_tickers.append(tk)
+                continue
+            blended_mu = sum(w * sleeve_results_obj[s.sleeve_id].mu_daily[tk] for s, w in avail) / avail_w
+            blended_mu = float(max(-0.02, min(0.02, blended_mu)))
+            blended_score = sum(w * sleeve_results_obj[s.sleeve_id].scores[tk] for s, w in avail) / avail_w
+            signals_by_ticker[tk] = {
+                "ticker": tk,
+                "session_date": session_d.isoformat(),
+                "decision_at": decision_utc.isoformat(),
+                "z_score": float(blended_score),
+                "mu_daily": blended_mu,
+                "sleeve_mu_daily": {
+                    s.sleeve_id: float(sleeve_results_obj[s.sleeve_id].mu_daily[tk]) for s, _ in avail
+                },
+                "sleeve_scores": {
+                    s.sleeve_id: float(sleeve_results_obj[s.sleeve_id].scores[tk]) for s, _ in avail
+                },
+                "available_weight_ratio": float(avail_w / total_active_weight),
+                "black_swan": tk in black_swan_set,
+            }
+    else:
+        excluded_tickers = list(clean_tickers)
+
+    effective_max_total_weight = float(alloc_result["effective_max_total_weight"])
+    coverage = float(len(signals_by_ticker) / len(clean_tickers)) if clean_tickers else 0.0
+    no_pretraining_contamination = not bool(alloc_result["any_contaminated_contributing"])
+    no_lookahead_verified = bool(regime_info["no_lookahead_verified"]) and all(
+        r.no_lookahead_verified for r in sleeve_results_obj.values()
+    )
+
+    metadata: dict[str, Any] = {
+        "signal_source": "multi_sleeve",
+        "config_sha256": spec.config_sha256,
+        "session_date": session_d.isoformat(),
+        "decision_at": decision_utc.isoformat(),
+        "pit_mode": spec.pit_mode,
+        "vintage_id": spec.vintage_id,
+        "universe_size": len(clean_tickers),
+        "signaled_count": len(signals_by_ticker),
+        "signal_coverage_ratio": coverage,
+        "excluded_tickers": sorted(excluded_tickers),
+        "stale_tickers": sorted(stale_tickers),
+        "pit_rejected_count": total_pit_rejected,
+        "black_swan_tickers": sorted(black_swan_set),
+        "macro_exposure": effective_max_total_weight,
+        "macro_gate": {
+            "enabled": False,
+            "superseded_by": "regime_allocator",
+            "legacy_use_macro_regime_gate": bool(spec.use_macro_regime_gate),
+        },
+        "sleeve_results": {sid: res.to_dict() for sid, res in sleeve_results_obj.items()},
+        "sleeve_weights": sleeve_weights,
+        "regime_info": regime_info,
+        "allocator_result": alloc_result,
+        "effective_max_total_weight": effective_max_total_weight,
+        "pretraining_contaminated": bool(any(r.is_contaminated for r in sleeve_results_obj.values())),
+        "no_pretraining_contamination": no_pretraining_contamination,
+        "no_lookahead_verified": no_lookahead_verified,
+    }
+    json.dumps(metadata, allow_nan=False)
+    json.dumps(signals_by_ticker, allow_nan=False)
+    return signals_by_ticker, black_swan_set, effective_max_total_weight, metadata
+
+
 def generate_signals(
     spec: StrategySpec,
     session_date: date | datetime | str,
@@ -1822,4 +2658,6 @@ def generate_signals(
         return generate_factor_signals(spec, session_date, tickers, **kwargs)
     if spec.signal_source == "foundation_model":
         return generate_foundation_signals(spec, session_date, tickers, **kwargs)
+    if spec.signal_source == "multi_sleeve":
+        return generate_multi_sleeve_signals(spec, session_date, tickers, **kwargs)
     raise ValueError(f"unsupported signal_source: {spec.signal_source!r}")

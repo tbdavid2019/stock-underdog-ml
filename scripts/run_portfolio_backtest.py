@@ -21,6 +21,7 @@ from backtest.portfolio_backtest import (
     run_portfolio_backtest,
     run_walk_forward_backtest,
 )
+from backtest.regime_allocator import AlphaSleeveSpec, RegimeAllocatorSpec
 from backtest.signal_engine import StrategySpec
 
 
@@ -57,6 +58,13 @@ def _json_default(obj: Any) -> Any:
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
+def _load_json_arg(raw: str) -> Any:
+    text = str(raw).strip()
+    if text.startswith("@"):
+        return json.loads(Path(text[1:]).read_text(encoding="utf-8"))
+    return json.loads(text)
+
+
 def _build_base_spec(args: argparse.Namespace) -> StrategySpec:
     mkt = str(args.market).strip().upper()
     if mkt not in ("TW", "US"):
@@ -65,11 +73,29 @@ def _build_base_spec(args: argparse.Namespace) -> StrategySpec:
     cost_ver = "tw-stock-v1" if mkt == "TW" else "us-equity-v1"
     benchmark = args.benchmark.strip().upper() if args.benchmark else ("0050.TW" if mkt == "TW" else "SPY")
 
+    signal_source = args.signal_source
+    sleeves: tuple[AlphaSleeveSpec, ...] | None = None
+    regime_allocator: RegimeAllocatorSpec | None = None
+
+    if getattr(args, "sleeves_json", None) is not None:
+        raw_sleeves = _load_json_arg(args.sleeves_json)
+        if not isinstance(raw_sleeves, list):
+            raise ValueError("--sleeves-json must decode to a JSON list of AlphaSleeveSpec objects")
+        sleeves = tuple(AlphaSleeveSpec.from_dict(item) for item in raw_sleeves)
+        signal_source = "multi_sleeve"
+
+    if getattr(args, "regime_config_json", None) is not None:
+        raw_regime = _load_json_arg(args.regime_config_json)
+        if not isinstance(raw_regime, dict):
+            raise ValueError("--regime-config-json must decode to a JSON object for RegimeAllocatorSpec")
+        regime_allocator = RegimeAllocatorSpec.from_dict(raw_regime)
+        signal_source = "multi_sleeve"
+
     return StrategySpec(
         strategy_name=args.strategy_name,
         market=mkt,
         currency=ccy,
-        signal_source=args.signal_source,
+        signal_source=signal_source,
         benchmark_ticker=benchmark,
         cost_schedule_version=cost_ver,
         top_k=args.top_k,
@@ -83,6 +109,8 @@ def _build_base_spec(args: argparse.Namespace) -> StrategySpec:
         model_weight_cutoff_date=args.model_cutoff,
         risk_free_source=args.risk_free_source,
         risk_free_constant_annual_pct=args.risk_free_pct,
+        sleeves=sleeves,
+        regime_allocator=regime_allocator,
     )
 
 
@@ -117,7 +145,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vintage-id", default=None)
     p.add_argument("--pit-mode", choices=("replay_vintage_id", "live_pit"), default="replay_vintage_id")
     p.add_argument("--strategy-name", default="factor_composite_v1")
-    p.add_argument("--signal-source", choices=("factor_composite", "foundation_model"), default="factor_composite")
+    p.add_argument(
+        "--signal-source",
+        choices=("factor_composite", "foundation_model", "multi_sleeve"),
+        default="factor_composite",
+    )
+    p.add_argument(
+        "--sleeves-json",
+        default=None,
+        help="JSON list (or @path/to/sleeves.json) of AlphaSleeveSpec dicts; forces signal_source='multi_sleeve'",
+    )
+    p.add_argument(
+        "--regime-config-json",
+        default=None,
+        help="JSON object (or @path/to/regime.json) for RegimeAllocatorSpec; forces signal_source='multi_sleeve'",
+    )
     p.add_argument("--model-name", default=None)
     p.add_argument("--model-cutoff", default=None)
     p.add_argument("--top-k", type=int, default=10)
@@ -170,6 +212,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "summary": res["summary"],
             "segments": res["segments"],
         }
+        if res.get("regime_history") is not None:
+            out["regime_history"] = res["regime_history"]
+        if res.get("sleeve_weights_history") is not None:
+            out["sleeve_weights_history"] = res["sleeve_weights_history"]
+        if res.get("sleeve_attribution") is not None:
+            out["sleeve_attribution"] = res["sleeve_attribution"]
     elif args.mode == "walk_forward":
         grid = json.loads(args.param_grid_json) if args.param_grid_json else _default_param_grid(base_spec)
         res = run_walk_forward_backtest(
