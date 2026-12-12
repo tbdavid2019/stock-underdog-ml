@@ -24,6 +24,13 @@
 - **WHEN** 對 `h = 20` 日前瞻視窗執行 Quintile 評估
 - **THEN** 系統採 `1/20` 重疊分層日報酬複利而非直接連乘 20 日重疊報酬，避免累積報酬被虛增約 20 倍
 
+### Requirement: Regime-Conditioned IC and Rolling Alpha-Decay Window Detection
+系統 SHALL 在提供可選 `covariate_store` 時按決策日 `regime(t)` 與 `(factor, horizon)` 計算分市況 RankIC 與 IC_IR（未提供則標記 `regime_diagnostics_status: "unavailable"`，不假造 `insufficient_macro_data`；需 `N >= max(10, H)`、且 `ic_ir` 需 `N >= 20 AND std > 1e-12`，附 `effective_independent_obs = round(N / H, 2)`），並於 `decay_stats_json` 輸出 `min_periods=60` 失靈區間，且同步傳播總經 PIT 模式至 `no_lookahead_verified` 與 `data_snapshot_sha256`。
+
+#### Scenario: Factor that works in bull markets but fails in stress regimes is diagnosed clearly
+- **WHEN** 傳入 `covariate_store` 評估動能因子，其在決策日 `bull_low_vol` 具正 RankIC，於 `high_vol_stress` 連續 `>= 20` 日滾動 60 日 RankIC `<= 0`
+- **THEN** 系統於 `summary_json["ic_by_regime"]` 區分市況表現與 `effective_independent_obs`，並於 `decay_stats_json["rolling_60d_decay_windows"]` 依 `(factor, horizon)` 列出失靈起迄日與主導市況
+
 ### Requirement: Pairwise Correlation Matrix and Clean PIT Neutralization
 系統 SHALL 輸出多因子橫截面相關係數矩陣（標示 `|corr| >= 0.7` 冗餘對），並提供僅用 `< decision_session` 滾動市場 Beta 與產業分組之殘差中性化管線；擬合前 MUST 僅先剔除訊號前硬排除標的（黑天鵝、停牌、過期／下市），且不足 30 日 Beta 標的採統一排除策略避免混尺。
 

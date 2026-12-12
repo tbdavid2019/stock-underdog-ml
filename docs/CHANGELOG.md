@@ -11,7 +11,7 @@
 ### 變更項目
 - **歸檔既有回測閉環規格與建立四階段機構級量化平台 OpenSpec 計畫 (`openspec/`)**：
   - 歸檔已完成實作之 `daily-portfolio-backtest-and-paper-loop` 至 `openspec/changes/archive/2026-12-12-daily-portfolio-backtest-and-paper-loop/`，並將 13 項規格同步至 `openspec/specs/{historical-trading-simulation,paper-trading,web-dashboard-ui}/spec.md`。
-  - 建立並完成五輪多方審查（`codex`、`opencode`、`omp`、`egm-design`、`egm-implementation-readiness`）定案之 4 份依序推進 OpenSpec 計畫：`multi-sleeve-regime-allocator`（多策略袖套＋PIT Regime 動態配權）、`factor-research-lab`（橫截面 Factor Lab、Jegadeesh-Titman 分層、跨家族 BH-FDR 與兩階段產業／Beta 中性化）、`pit-alpha-library-expansion`（台股分點／跨市場供應鏈密封批次與凍結 revision-to-cutoff 多模型共識）與 `quant-research-workbench`（獨立 SQLite WAL＋隔離 `spawn` 子行程＋嚴格精確 Origin CSRF 之管理員研究工作台），全數通過 `openspec validate --all --strict`（30/30）。
+  - 建立並完成多輪敵意與資深量化研究員審查（`codex`、`opencode`、`omp`、`egm-design`、`egm-implementation-readiness`、`egm-zoom-out`）定案之 4 份依序推進 OpenSpec 計畫：`multi-sleeve-regime-allocator`（多策略袖套＋PIT Regime 動態配權、Gross/Cost Drag/Top-Bottom 持股歸因與單段落內分 Regime 績效矩陣）、`factor-research-lab`（橫截面 Factor Lab、Jegadeesh-Titman 分層、跨家族 BH-FDR、決策日分 Regime 條件 IC 與兩階段產業／Beta 中性化）、`pit-alpha-library-expansion`（台股分點／跨市場供應鏈寫入期密封批次與凍結 revision-to-cutoff 多模型共識）與 `quant-research-workbench`（獨立 SQLite WAL 任務與 `workbench_presets` 策略範本庫、2–5 筆回測並排比較 `/runs/compare`、隔離 `spawn` 子行程與嚴格精確 Origin CSRF 管理員研究工作台），全數通過 `openspec validate --all --strict`（30/30）。
 - **重寫專案開發憲章 (`AGENTS.md`)**：
   - 明確訂定本專案為「機構級多策略／多因子量化對沖基金與多因子 ETF 系統」，補齊嚴格 PIT 雙軌倉儲、多 Alpha 袖套與 Regime Meta-Allocator、防作弊統計證明（Newey-West HAC Alpha、Bootstrap CI、Purged + Embargoed Walk-Forward、FDR 校正）、同源調倉閉環、專業金融命名鐵律，以及推送遠端前必經 `codex` / `opencode` / `omp` 三方 Code Review 並清零 P0/P1 之強制閘門。
 - **徹底移除舊有非專業策略命名並統一正名為 `ma_pullback`（「季線支撐」）**：

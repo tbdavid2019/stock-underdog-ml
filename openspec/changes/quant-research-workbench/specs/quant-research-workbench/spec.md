@@ -30,3 +30,10 @@
 #### Scenario: Crash during committing reconciles idempotently without losing committed run
 - **WHEN** 子行程於 `committing` 階段寫入 `backtest_runs` 後、更新 SQLite 前異常終止，伺服器重啟復原
 - **THEN** 排程器在取得 `fcntl.flock` 後查核 `result_run_id` 已存於 DuckDB 並冪等補轉為 `succeeded`，若不存在則轉為淨化之 `failed`
+
+### Requirement: Named Strategy Presets Library and Multi-Run Regime Comparison
+系統 SHALL 於 SQLite WAL 建立 `workbench_presets`（含 `schema_version`、`COLLATE NOCASE` 唯一名稱、上限 `100` 筆、重名回 `409`、走 `<= 64 KB` Pre-Parse 與 `extra="forbid"` 驗證）；`GET /runs/compare` MUST 去重並限 `2..5` 筆、預設拒絕跨市場（`422` 除非 `allow_cross_market=true`），同時回傳 `full_run_kpis`、共同交集重基準 `1.0` 之 `aligned_overlap`、`compatibility_warnings` 與舊 DB 降級。
+
+#### Scenario: Admin saves validated preset and compares compatible or mismatched runs safely
+- **WHEN** 已認證管理員建立重複名稱範本，或查詢 `GET /api/v1/workbench/runs/compare?run_ids=r1,r2` 比較兩筆不同起迄日（同市場）回測
+- **THEN** 重名範本回 `409` 而不拋 `500`；並排比較回傳 `compatibility_warnings: ["date_range_mismatch"]`、`full_run_kpis` 與重基準至 `1.0` 之 `aligned_overlap`（跨市場未帶允許旗標回 `422`、不存在回 `404`）

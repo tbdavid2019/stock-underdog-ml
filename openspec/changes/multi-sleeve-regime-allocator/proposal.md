@@ -12,8 +12,8 @@
 - **純 PIT 市場 Regime 分類器與滾動樣本外配權器 (`backtest/regime_allocator.py`)**：
   - 建立零即時網路請求且具明確決策優先序與預設門檻的 PIT Regime 分類器（`credit_stress (0.35)` > `high_vol_stress (0.50)` > `insufficient_macro_data (0.50)` > `choppy_neutral (0.75)` > `bull_low_vol (1.00)`），啟用時取代舊 `use_macro_regime_gate` 作為單一宏觀曝險權威以杜絕重複降倉。
   - 建立嚴格結算邊界（`open(s+1) -> close(s+H)` 於 `decision_at(s+H)` 結算，故 `s + H <= t`）之滾動樣本外 RankIC／Sharpe 配權器，含污染樣本剔除、不可行權重現金降曝險保護與模擬盤歷史袖套分數同步。
-- **安全資料庫遷移、顯式寫入與歸因持久化 (`backtest/portfolio_backtest.py`、`backtest/paper_rebalancer.py`、`data/duckdb_manager.py`)**：
-  - 將 `portfolio_backtest.py` 之位置參數 `INSERT INTO backtest_runs` 改為顯式欄位名寫入，於 `DuckDBManager._schema_ready_read_only()` 補齊新欄位檢查（經 `core/duckdb_lock.py` 序列化），保存 `regime_history_json`、`sleeve_weights_history_json`、`sleeve_attribution_json` 並將多源輸入納入 `data_snapshot_sha256`。
+- **安全資料庫遷移、顯式寫入、分 Regime 績效診斷與歸因持久化 (`backtest/portfolio_backtest.py`、`backtest/paper_rebalancer.py`、`data/duckdb_manager.py`)**：
+  - 將 `portfolio_backtest.py` 之位置參數 `INSERT INTO backtest_runs` 改為顯式欄位名寫入，於 `DuckDBManager._schema_ready_read_only()` 補齊新欄位檢查（經 `core/duckdb_lock.py` 序列化），保存 `regime_history_json`、`sleeve_weights_history_json`、`sleeve_attribution_json`（內含 **Gross vs Net 成本拖累／Top-Bottom 持股貢獻拆解**、按決策日 `regime(t-1)` 分組之 **單一段落內回撤分 Regime 績效矩陣**，以及 **滾動 60 日失靈區間**）並將多源輸入納入 `data_snapshot_sha256`。
 - **非目標（Non-Goals）**：
   - 本階段不含 Factor Lab 統計報表（Plan 2）、台股分點／產業鏈 PIT 擴充（Plan 3）與網頁互動工作台（Plan 4）。
 

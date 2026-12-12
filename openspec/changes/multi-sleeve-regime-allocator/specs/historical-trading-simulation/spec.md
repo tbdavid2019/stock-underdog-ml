@@ -12,3 +12,10 @@
 #### Scenario: Paper rebalancer reproduces historical rolling OOS sleeve weights
 - **WHEN** `paper_rebalancer.py` 載入凍結之多袖套 `paper_account_bindings` 執行每日調倉
 - **THEN** 系統透過 `StrategySpec.from_dict()` 通過 `config_sha256` 驗算，並由持久化袖套分數歷史或 PIT 滾動重播產出與歷史回測位元一致之當日袖套配權
+
+### Requirement: Regime-Conditioned Performance Breakdown and Rolling Failure-Window Diagnostics
+系統 SHALL 於 `sleeve_attribution_json` 輸出 Gross/Cost Drag/Top-Bottom 持股歸因、`by_regime` 矩陣與具型別之 `rolling_decay_windows`（`min_periods=60`，總期數 `< 79` 回 `[]`）。`by_regime` MUST 以決策日 `regime(t-1)` 分組、回撤採單一連續段落內最大回撤（附 `episode_count`），`N >= 10` 報累積報酬與勝率、`N >= 20 AND std > 1e-12` 才報年化報酬與超額 Sharpe（對 `rf`），全數通過 `allow_nan=False`。
+
+#### Scenario: Disjoint sparse regime episodes never produce phantom drawdown or extreme annualization
+- **WHEN** `credit_stress` 於不同年度零星出現兩段共 `12` 日（零曝險日報酬零變異），而 `bull_low_vol` 出現 `180` 日
+- **THEN** `by_regime.credit_stress` 回傳 `episode_count: 2`、單段落內最大回撤、`annualized_return: null` 與 `excess_sharpe: null`（標記 `insufficient_samples` 或 `zero_variance`），絕不跨年拼接幽靈回撤或虛算極端年化值

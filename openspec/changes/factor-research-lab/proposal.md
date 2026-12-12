@@ -8,7 +8,7 @@
 
 - **純 Python/NumPy 橫截面因子研究引擎 (`backtest/factor_lab.py`、`backtest/metrics.py`)**：
   - 前置依賴 Plan 1 之 `SleeveSignalResult` 契約；於 `backtest/metrics.py` 抽出可重用單樣本 `compute_mean_hac_tstat(series, max_lag)`（`max_lag >= horizon - 1`），計算嚴格 PIT 交易日對齊（`open(t+1) -> close(t+H)` 還原總報酬）之每日橫截面 Pearson IC 與 average-rank Spearman RankIC、IC_IR、Bonferroni／BH-FDR 跨因子×步長多重檢定校正與 `forward_drop_rate` 揭露。
-  - 採用 **Jegadeesh-Titman `1/h` 重疊分層日報酬**計算 Quintile（Q1–Q5）累積與年化報酬及 Q5−Q1 多空價差（杜絕重疊步長複利高估），並明確拆解「訊號排序自我相關衰減（含半衰期）」與「頂層分組投組換手率」，外加多因子相關係數矩陣。
+  - 採用 **Jegadeesh-Titman `1/h` 重疊分層日報酬**計算 Quintile（Q1–Q5）累積與年化報酬及 Q5−Q1 多空價差（杜絕重疊步長複利高估），並明確拆解「訊號排序自我相關衰減（含半衰期）」與「頂層分組投組換手率」，同時輸出 **分 Regime 條件 IC（`ic_by_regime`）與滾動 60 日 RankIC 失靈區間（`decay_windows`）** 及多因子相關係數矩陣。
 - **PIT 產業與滾動 Beta 中性化管線 (`backtest/factor_lab.py`、`backtest/signal_engine.py`)**：
   - 在擬合殘差化前強制先剔除 `forced_zero_tickers` 與缺值標的、統一處理不足 30 日 Beta 標的，並支援於單袖套（避免洗掉 `low_vol` Alpha）或合成層配置 `neutralization_mode`（`StrategySpec.to_dict()` 於預設 `"none"` 省略輸出以維持舊 `config_sha256`）。
   - 擴充 `generate_signals()`／`generate_factor_signals()` 接收 `sector_map` 與 `benchmark_bars`。

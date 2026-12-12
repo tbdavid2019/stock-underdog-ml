@@ -13,8 +13,8 @@
 - **WHEN** 管理員透過 Passkey 解鎖後勾選多袖套與中性化設定並點擊執行
 - **THEN** 前端發送 `POST /api/v1/workbench/jobs/backtest`、自動輪詢 `GET /api/v1/workbench/jobs/{job_id}`，並於完成後載入對應 `run_id` 與歸因圖表
 
-### Requirement: Sleeve Attribution and Factor Lab Visual Analytics
-工作台前端 SHALL 以 Chart.js 與終端風格表格呈現袖套每日權重時序、歸因對帳表，以及 Factor Lab 診斷圖表（各因子 RankIC／IC_IR、Quintile Q1–Q5 柱狀圖、衰減曲線與相關係數熱圖），支援深淺色雙主題切換重繪且零寫死假資料。
+### Requirement: Sleeve Attribution, Regime Diagnostics, Presets and Factor Lab Analytics
+工作台前端 SHALL 以 Chart.js 與終端風格表格呈現命名策略範本收藏／載入、2–5 組投組並排比較、分 Regime 績效矩陣（標示 `< 10` 日樣本不足）、帶 Regime 色塊背景之滾動 60 日超額報酬／RankIC 失靈期高亮圖、袖套動態權重與歸因對帳表，以及 Factor Lab（RankIC、Quintile、衰減、相關熱圖），支援雙主題切換且零寫死假資料。
 
 #### Scenario: Factor Lab and sleeve attribution charts update cleanly on theme toggle
 - **WHEN** 管理員載入 Factor Lab 結果與多袖套歸因後切換深／淺色主題

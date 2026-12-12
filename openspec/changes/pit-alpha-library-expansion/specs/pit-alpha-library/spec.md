@@ -14,7 +14,7 @@
 - **THEN** 兩者產出完全相同之橫截面分數、更新 `data_snapshot_sha256` 並同步記錄 `source_tiers` 與 `no_lookahead_verified`
 
 ### Requirement: Deterministic Snapshot Supply Chain Graph and Cross-Market Benchmark PIT
-系統 SHALL 將正規化供應鏈邊存入 append-only `industry_chain_pit_snapshots` 並以不可變 `industry_chain_snapshot_commits` 密封（提交後禁追加列、讀取驗算 `row_count`/`batch_sha256`、`commit.available_at = max(row.available_at)`）。`live_pit` 僅選取 `effective_from <= decision_at AND available_at <= decision_at AND completed_at <= decision_at AND ingested_at <= decision_at` 之最新快照；鎖定重播放寬 `completed_at`/`ingested_at` 時必標 `no_lookahead_verified: false`。
+系統 SHALL 將正規化供應鏈邊存入 append-only `industry_chain_pit_snapshots` 並於寫入提交階段以不可變 `industry_chain_snapshot_commits` 密封（提交後禁追加列、寫入時驗算 `row_count`/`batch_sha256` 與 `commit.available_at = max(row.available_at)`，空圖譜刪除全邊以 `is_deleted=TRUE` 記錄）。`live_pit` 僅選取 `effective_from`/`available_at`/`completed_at`/`ingested_at <= decision_at` 之單一最新提交快照；鎖定重播標記 `no_lookahead_verified: false`。
 
 #### Scenario: Taiwan target never leaks same-day US neighbor or SPY benchmark close
 - **WHEN** 台股 `2330.TW` 關聯美股 `NVDA`，於台股 `t` 日（`18:00 Asia/Taipei`）計算 `supply_chain_momentum`
